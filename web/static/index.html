@@ -103,7 +103,11 @@
     font-family: var(--font);
     font-size: 13px;
     font-weight: 500;
-    transition: all var(--transition-med);
+    transition:
+      color var(--transition-med),
+      border-color var(--transition-med),
+      background-color var(--transition-med),
+      box-shadow var(--transition-med);
   }
 
   nav button:hover { color: var(--text); border-color: var(--border); }
@@ -162,7 +166,14 @@
     font-family: var(--font);
     font-size: 13px;
     font-weight: 500;
-    transition: all var(--transition-fast);
+    transition:
+      color var(--transition-fast),
+      border-color var(--transition-fast),
+      background-color var(--transition-fast),
+      box-shadow var(--transition-fast),
+      transform var(--transition-fast),
+      opacity var(--transition-fast),
+      filter var(--transition-fast);
     box-shadow: 0 1px 2px rgba(0,0,0,0.25);
     position: relative;
   }
@@ -272,7 +283,11 @@
     font-size: 11px;
     font-weight: 600;
     box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
-    transition: all var(--transition-fast);
+    transition:
+      color var(--transition-fast),
+      border-color var(--transition-fast),
+      background-color var(--transition-fast),
+      box-shadow var(--transition-fast);
   }
   .badge-green  { background: linear-gradient(180deg, rgba(63,185,80,0.22), rgba(63,185,80,0.12));  color: var(--green-bright); border: 1px solid var(--green); }
   .badge-red    { background: linear-gradient(180deg, rgba(248,81,73,0.18), rgba(248,81,73,0.09));  color: var(--red-bright);   border: 1px solid var(--red); }
@@ -664,7 +679,10 @@
     border-color: var(--cyan);
     background: linear-gradient(180deg, rgba(88,166,255,0.22) 0%, rgba(19,39,63,0.9) 100%);
     box-shadow: 0 0 0 1px rgba(88,166,255,0.8), 0 0 0 4px rgba(88,166,255,0.2), 0 0 18px rgba(88,166,255,0.12), inset 0 0 20px rgba(88,166,255,0.1);
-    transition: all var(--transition-med);
+    transition:
+      border-color var(--transition-med),
+      background var(--transition-med),
+      box-shadow var(--transition-med);
   }
   @keyframes led-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
   .r510-bay.bay--monitoring .bay-led { animation: led-pulse 2s ease-in-out infinite; }
@@ -1187,6 +1205,29 @@
   .tab-content.active { animation: tab-fade-in 0.2s ease; }
   @keyframes tab-fade-in { from { opacity: 0; } to { opacity: 1; } }
 
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .op-section.section-flash,
+    .skeleton,
+    .prog-fill.active,
+    .r510-bay.bay--monitoring .bay-led,
+    .tab-content.active {
+      animation: none !important;
+    }
+    nav button,
+    .btn,
+    .badge,
+    .prog-fill,
+    .r510-bay,
+    .r510-bay.bay--selected {
+      transition-duration: 0.01ms !important;
+    }
+    .btn:hover,
+    .r510-bay:hover {
+      transform: none;
+    }
+  }
+
   @keyframes bay-select-pulse {
     0%   { box-shadow: 0 0 0 0 rgba(88,166,255,0.6); }
     50%  { box-shadow: 0 0 0 6px rgba(88,166,255,0.15); }
@@ -1476,7 +1517,6 @@
 
 </main>
 
-<script src="/static/xlsx-js-style.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const TERMINAL_STATUSES = new Set(['done', 'done_nostart', 'failed', 'lost']);
@@ -1505,6 +1545,7 @@ let logsDeleting = false;
 let logsSelectedRowIds = new Set();
 let logsRowLinesById = new Map();
 let formatLogBySerial = {};
+let xlsxLoaderPromise = null;
 
 function setStatus(id, msg, cls) {
   const now = Date.now();
@@ -1573,6 +1614,33 @@ function showToast(msg, type, durationMs) {
     toast.style.transform = 'translateX(16px)';
     setTimeout(() => toast.remove(), 320);
   }, delay);
+}
+
+function ensureXlsxLoaded() {
+  if (window.XLSX) return Promise.resolve(window.XLSX);
+  if (!xlsxLoaderPromise) {
+    xlsxLoaderPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = '/static/xlsx-js-style.min.js';
+      script.async = true;
+      script.onload = () => {
+        if (window.XLSX) {
+          resolve(window.XLSX);
+          return;
+        }
+        script.remove();
+        xlsxLoaderPromise = null;
+        reject(new Error('Excel export tools loaded without XLSX support.'));
+      };
+      script.onerror = () => {
+        script.remove();
+        xlsxLoaderPromise = null;
+        reject(new Error('Failed to load Excel export tools.'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return xlsxLoaderPromise;
 }
 
 function showConfirmDialog(title, message, devLines) {
@@ -1654,13 +1722,15 @@ function healthBadge(h) {
   return `<span class="badge ${v > 90 ? 'badge-green' : 'badge-red'}">${v}%</span>`;
 }
 
-function speedBadge(speed) {
-  if (!speed || ['?','timeout','no data','error'].includes(speed)) {
-    return `<span class="badge badge-red">${speed || '?'}</span>`;
+function speedBadge(speed, reason = '') {
+  const text = String(speed || '?');
+  const titleAttr = reason ? ` title="${escapeHtml(reason)}"` : '';
+  if (!speed || ['?','timeout','no data','error'].includes(text)) {
+    return `<span class="badge badge-red"${titleAttr}>${escapeHtml(text)}</span>`;
   }
-  const m = speed.match(/([\d.]+)/);
-  if (!m) return `<span class="badge badge-yellow">${speed}</span>`;
-  return `<span class="badge ${parseFloat(m[1]) >= 100 ? 'badge-green' : 'badge-yellow'}">${speed}</span>`;
+  const m = text.match(/([\d.]+)/);
+  if (!m) return `<span class="badge badge-yellow"${titleAttr}>${escapeHtml(text)}</span>`;
+  return `<span class="badge ${parseFloat(m[1]) >= 100 ? 'badge-green' : 'badge-yellow'}"${titleAttr}>${escapeHtml(text)}</span>`;
 }
 
 function postJSON(url, body, opts = {}) {
@@ -2232,7 +2302,7 @@ function renderSpeedLastRunPanel() {
       <div class="path" title="${escapeHtml(r.device || '')}">${escapeHtml(r.device || '—')}</div>
       <div class="truncate" title="${escapeHtml(serialText)}">${escapeHtml(serialText)}</div>
       <div class="truncate" title="${escapeHtml(modelText)}">${escapeHtml(modelText)}</div>
-      <div>${speedBadge(r.speed || '?')}</div>
+      <div>${speedBadge(r.speed || '?', r.reason || '')}</div>
       <div>${escapeHtml(testedText)}</div>
     </div>`;
   }).join('');
@@ -2310,11 +2380,15 @@ function rebuildFormatHistoryFromLogLines(lines) {
       runSeq: 0,
       lastStartAt: null,
       latest: null,
+      seenStartForRun: false,
+      acceptedTerminalForRun: false,
     };
 
     if (ev.event === 'FORMAT_STARTED') {
       ctx.runSeq += 1;
       ctx.lastStartAt = ev.at || null;
+      ctx.seenStartForRun = true;
+      ctx.acceptedTerminalForRun = false;
       ctx.latest = {
         event: ev.event,
         state: 'started',
@@ -2327,6 +2401,11 @@ function rebuildFormatHistoryFromLogLines(lines) {
         runSeq: ctx.runSeq,
       };
     } else if (ev.event === 'FORMAT_COMPLETE') {
+      if (ctx.seenStartForRun && ctx.acceptedTerminalForRun) {
+        runStateBySerial[serial] = ctx;
+        if (ctx.latest) map[serial] = { ...ctx.latest };
+        return;
+      }
       const completedAt = ev.at || null;
       ctx.latest = {
         event: ev.event,
@@ -2339,15 +2418,12 @@ function rebuildFormatHistoryFromLogLines(lines) {
         timeoutConfirmed: false,
         runSeq: ctx.runSeq,
       };
+      if (ctx.seenStartForRun) ctx.acceptedTerminalForRun = true;
     } else if (ev.event === 'FORMAT_COMPLETE_FMT_TIMEOUT') {
-      // Timeout completion should not override canonical complete (or duplicate timeout) for the same run.
-      if (
-        ctx.latest &&
-        ctx.latest.runSeq === ctx.runSeq &&
-        (ctx.latest.event === 'FORMAT_COMPLETE' || ctx.latest.event === 'FORMAT_COMPLETE_FMT_TIMEOUT')
-      ) {
+      // Once a visible start exists, keep the first terminal event for that run.
+      if (ctx.seenStartForRun && ctx.acceptedTerminalForRun) {
         runStateBySerial[serial] = ctx;
-        map[serial] = { ...ctx.latest };
+        if (ctx.latest) map[serial] = { ...ctx.latest };
         return;
       }
       const completedAt = ev.at || null;
@@ -2362,7 +2438,13 @@ function rebuildFormatHistoryFromLogLines(lines) {
         timeoutConfirmed: true,
         runSeq: ctx.runSeq,
       };
+      if (ctx.seenStartForRun) ctx.acceptedTerminalForRun = true;
     } else if (ev.event === 'FORMAT_FAILED' || ev.event === 'FORMAT_LOST' || ev.event === 'FORMAT_START_FAILED') {
+      if (ctx.seenStartForRun && ctx.acceptedTerminalForRun) {
+        runStateBySerial[serial] = ctx;
+        if (ctx.latest) map[serial] = { ...ctx.latest };
+        return;
+      }
       if (ev.event === 'FORMAT_START_FAILED') ctx.lastStartAt = null;
       ctx.latest = {
         event: ev.event,
@@ -2375,6 +2457,7 @@ function rebuildFormatHistoryFromLogLines(lines) {
         timeoutConfirmed: false,
         runSeq: ctx.runSeq,
       };
+      if (ctx.seenStartForRun) ctx.acceptedTerminalForRun = true;
     }
 
     runStateBySerial[serial] = ctx;
@@ -3600,7 +3683,7 @@ function renderSlotActionResults(slotObj) {
   }
 
   const sRes = slotObj ? slotActionState.speedResultsBySlot[slotObj.slot] : null;
-  $('slot-speed-result').innerHTML = sRes ? speedBadge(sRes.speed) : '<span class="dim">Not tested</span>';
+  $('slot-speed-result').innerHTML = sRes ? speedBadge(sRes.speed, sRes.reason || '') : '<span class="dim">Not tested</span>';
   $('slot-speed-meta').textContent = sRes ? `Tested ${fmtTime(sRes.at)}` : '';
 
   const fRes = slotObj ? slotActionState.formatResults[slotObj.slot] : null;
@@ -4145,7 +4228,6 @@ function runHealthEnrichment(fromSlotAction) {
         showToast(`✓ Health shown in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}`, 'success');
         recordAction('Show Health', 'success', devices.length, `done in ${elapsed}${warn}`);
       }
-      refreshSlotsQuietly();
     })
     .catch(err => {
       const msg = friendlyApiError(err, 'health scan failed');
@@ -4311,6 +4393,7 @@ function parseSpeedRunUpdatesFromLogLines(lines, runId, pathInfoByPath) {
         serial: String(group.serial || '').trim() || info.serial || '?',
         model: info.model || '?',
         speed: String(group.read || '').trim() || '?',
+        reason: extractLogField(message, 'reason'),
         at: atIso,
       });
     });
@@ -4346,6 +4429,7 @@ function runSpeedForSelection() {
       const atDate = row.at ? new Date(row.at) : new Date();
       slotActionState.speedResultsBySlot[row.slot] = {
         speed: row.speed || '?',
+        reason: row.reason || '',
         at: Number.isFinite(atDate.getTime()) ? atDate : new Date(),
       };
     });
@@ -4414,6 +4498,7 @@ function runSpeedForSelection() {
           serial: r && r.serial ? String(r.serial).trim() : info.serial,
           model: r && r.model ? String(r.model).trim() : info.model,
           speed,
+          reason: r && r.reason ? String(r.reason).trim() : '',
           at: now.toISOString(),
         };
       });
@@ -4628,12 +4713,20 @@ $('slots-health-btn').addEventListener('click', () => runHealthEnrichment(false)
 $('slot-select-present-btn').addEventListener('click', selectPresent);
 $('slot-select-invert-btn').addEventListener('click', invertSelection);
 
-$('slots-export-excel-btn').addEventListener('click', () => {
+$('slots-export-excel-btn').addEventListener('click', async () => {
   const present = slotsData.filter(s => s.status === 'PRESENT' && s.device);
   if (!present.length) { alert('No present disks to export.'); return; }
 
+  try {
+    await ensureXlsxLoaded();
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : 'Excel export unavailable.');
+    setStatus('slots-status', `✗ ${msg}`, 'error');
+    showToast(`✗ ${msg}`, 'error');
+    return;
+  }
+
   const headers = ['Model', 'Serial', 'Health'];
-  const colKeys = ['model', 'serial', 'health'];
 
   const rows = present.map(s => [
     s.device.model || '',

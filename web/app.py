@@ -146,8 +146,8 @@ def devstate_to_dict(s: _disk.DevState) -> dict:
     }
 
 
-def _get_devices_enriched(*, include_zeroed: bool = False) -> list[_disk.Device]:
-    devices = _disk.discover()
+def _get_devices_enriched(*, include_zeroed: bool = False, settle: bool = True) -> list[_disk.Device]:
+    devices = _disk.discover(settle=settle)
     if devices:
         _disk.enrich_lsblk(devices)
         _disk.enrich_fmt_status(devices)
@@ -491,7 +491,7 @@ def api_logs_delete():
 @app.route("/api/discover")
 def api_discover():
     try:
-        devices = _get_devices_enriched(include_zeroed=False)
+        devices = _get_devices_enriched(include_zeroed=False, settle=False)
         return jsonify([device_to_dict(d) for d in devices])
     except Exception as e:
         log.exception("discover failed")
@@ -501,7 +501,7 @@ def api_discover():
 @app.route("/api/missing")
 def api_missing():
     try:
-        devices = _get_devices_enriched(include_zeroed=False)
+        devices = _get_devices_enriched(include_zeroed=False, settle=False)
         by_port = {d.port: d for d in devices}
         ordered_ports = sorted(_disk.PORTS, key=lambda p: _disk.PORT_TO_SLOT.get(p, 999))
         slots = []
@@ -843,10 +843,19 @@ def api_format_poll():
         return jsonify({"error": "Polling cancelled by another session."}), 409
 
     # Allow monitor-only sessions (without /api/format/start) by lazily
-    # creating progress state for currently discovered devices.
-    discovered = _disk.discover()
-    _disk.enrich_lsblk(discovered)
-    by_path = {d.path: d for d in discovered}
+    # creating progress state for currently discovered devices, but skip
+    # rediscovery entirely when all requested paths are already tracked.
+    missing_paths: list[str] = []
+    with _progress_lock:
+        for path in device_paths:
+            if path not in _progress_states:
+                missing_paths.append(path)
+
+    by_path: dict[str, _disk.Device] = {}
+    if missing_paths:
+        discovered = _disk.discover(settle=False)
+        _disk.enrich_lsblk(discovered)
+        by_path = {d.path: d for d in discovered}
 
     results = []
     errors = []
@@ -915,15 +924,19 @@ def api_speedtest():
     valid_paths = {d.path for d in discovered}
     results = []
 
-    def _append_speed_result(row: dict) -> None:
-        results.append(row)
+    def _append_speed_result(row: dict, *, method: str | None = None) -> None:
+        payload = dict(row)
+        results.append(payload)
         _disk.log(
-            "SPEEDTEST "
-            f"run={run_id} "
-            f"serial={row.get('serial', '?')} "
-            f"dev={row.get('device', '?')} "
-            f"slot={row.get('slot', '?')} "
-            f"read={row.get('speed', '?')}"
+            _disk.format_speedtest_log(
+                run_id=run_id,
+                serial=str(payload.get("serial", "?")),
+                device=str(payload.get("device", "?")),
+                slot=payload.get("slot", "?"),
+                speed=str(payload.get("speed", "?")),
+                method=method,
+                reason=str(payload.get("reason", "")).strip() or None,
+            )
         )
 
     for path in device_paths:
@@ -942,48 +955,19 @@ def api_speedtest():
         serial = dev.serial or "?"
         model = dev.model or "?"
 
-        try:
-            r = subprocess.run(["blockdev", "--getsize64", path],
-                               capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                raise ValueError(f"blockdev failed with rc={r.returncode}")
-            size = int(r.stdout.strip())
-        except Exception:
-            size = 0
-
-        if size == 0:
-            _append_speed_result({
-                "device": path,
-                "slot": slot,
-                "serial": serial,
-                "model": model,
-                "speed": "no data",
-            })
-            continue
-
-        try:
-            r = subprocess.run(
-                ["dd", f"if={path}", "of=/dev/null", "bs=4M", "count=256", "iflag=direct"],
-                capture_output=True, text=True, timeout=60,
-            )
-            m_bytes = re.search(r"^(\d+) bytes", r.stderr, re.M)
-            if m_bytes and int(m_bytes.group(1)) == 0:
-                speed = "no data"
-            else:
-                m = re.search(r"([\d.]+)\s*(GB/s|MB/s|kB/s)", r.stderr)
-                speed = f"{m.group(1)} {m.group(2)}" if m else "?"
-        except subprocess.TimeoutExpired:
-            speed = "timeout"
-        except Exception:
-            speed = "error"
-
-        _append_speed_result({
+        speed_result = _disk.speedtest_read(path)
+        row = {
             "device": path,
             "slot": slot,
             "serial": serial,
             "model": model,
-            "speed": speed,
-        })
+            "speed": str(speed_result.get("speed") or "?"),
+        }
+        reason = str(speed_result.get("reason") or "").strip()
+        if reason:
+            row["reason"] = reason
+
+        _append_speed_result(row, method=str(speed_result.get("method") or "").strip() or None)
     return jsonify({"run_id": run_id, "results": results})
 
 

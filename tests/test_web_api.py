@@ -55,6 +55,14 @@ def _fake_device(path: str, port: str, serial: str = "SERIAL1"):
     return dev
 
 
+def _fake_discover(devices, calls=None):
+    def _discover(*, settle=True):
+        if calls is not None:
+            calls.append(settle)
+        return list(devices)
+    return _discover
+
+
 def _write_test_log(path, count):
     lines = [f"2026-03-11 00:00:00,000 INFO line-{i}" for i in range(count)]
     payload = "\n".join(lines) + ("\n" if lines else "")
@@ -67,7 +75,7 @@ def test_api_missing_skips_zeroed_probe_and_overlays_cache(monkeypatch, client):
     dev = _fake_device("/dev/sda", port, serial="S-001")
     calls = {"zeroed": 0}
 
-    monkeypatch.setattr(web_app._disk, "discover", lambda: [dev])
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
     monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
     monkeypatch.setattr(web_app._disk, "enrich_fmt_status", lambda devices: None)
 
@@ -84,6 +92,34 @@ def test_api_missing_skips_zeroed_probe_and_overlays_cache(monkeypatch, client):
     assert slot_row["status"] == "PRESENT"
     assert slot_row["device"]["zeroed"] == "zero"
     assert calls["zeroed"] == 0
+
+
+def test_api_missing_uses_fast_discover_without_settle(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    dev = _fake_device("/dev/sda", port, serial="S-fast-missing")
+    discover_calls = []
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev], discover_calls))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app._disk, "enrich_fmt_status", lambda devices: None)
+
+    res = client.get("/api/missing")
+    assert res.status_code == 200
+    assert discover_calls == [False]
+
+
+def test_api_discover_uses_fast_discover_without_settle(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    dev = _fake_device("/dev/sda", port, serial="S-fast-discover")
+    discover_calls = []
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev], discover_calls))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app._disk, "enrich_fmt_status", lambda devices: None)
+
+    res = client.get("/api/discover")
+    assert res.status_code == 200
+    assert discover_calls == [False]
 
 
 def test_api_health_returns_409_when_format_active(client):
@@ -116,30 +152,20 @@ def test_api_speedtest_returns_model_and_logs_incremental_rows(monkeypatch, clie
     dev_a.model = "MODEL-A"
     dev_b.model = "MODEL-B"
 
-    monkeypatch.setattr(web_app._disk, "discover", lambda: [dev_a, dev_b])
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev_a, dev_b]))
     monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
 
     logs = []
     monkeypatch.setattr(web_app._disk, "log", lambda msg: logs.append(msg))
-
-    def fake_run(cmd, capture_output, text, timeout):
-        if cmd[:2] == ["blockdev", "--getsize64"]:
-            return SimpleNamespace(returncode=0, stdout="1099511627776\n", stderr="")
-        if cmd and cmd[0] == "dd":
-            dev_path = ""
-            for token in cmd:
-                if token.startswith("if="):
-                    dev_path = token.split("=", 1)[1]
-                    break
-            speed = "160 MB/s" if dev_path == dev_a.path else "172 MB/s"
-            return SimpleNamespace(
-                returncode=0,
-                stdout="",
-                stderr=f"1073741824 bytes copied, 6.0 s, {speed}",
-            )
-        raise AssertionError(f"Unexpected command: {cmd}")
-
-    monkeypatch.setattr(web_app.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        web_app._disk,
+        "speedtest_read",
+        lambda path: {
+            "speed": "160 MB/s" if path == dev_a.path else "172 MB/s",
+            "method": "dd",
+            "reason": None,
+        },
+    )
 
     res = client.post(
         "/api/speedtest",
@@ -154,15 +180,102 @@ def test_api_speedtest_returns_model_and_logs_incremental_rows(monkeypatch, clie
     assert [r["speed"] for r in payload["results"]] == ["160 MB/s", "172 MB/s"]
     assert len(logs) == 2
     assert all("SPEEDTEST run=run-123 " in line for line in logs)
+    assert all("method=dd" in line for line in logs)
     assert any(f"dev={dev_a.path}" in line for line in logs)
     assert any(f"dev={dev_b.path}" in line for line in logs)
+
+
+def test_api_speedtest_returns_sg_fallback_speed(monkeypatch, client):
+    dev = _fake_device("/dev/sda", web_app._disk.PORTS[0], serial="S-SG")
+    dev.model = "MODEL-SG"
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+
+    logs = []
+    monkeypatch.setattr(web_app._disk, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(
+        web_app._disk,
+        "speedtest_read",
+        lambda path: {"speed": "239.89 MB/s", "method": "sg_dd", "reason": None},
+    )
+
+    res = client.post("/api/speedtest", json={"devices": [dev.path], "run_id": "run-sg"})
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert payload["results"] == [{
+        "device": dev.path,
+        "slot": dev.slot,
+        "serial": dev.serial,
+        "model": dev.model,
+        "speed": "239.89 MB/s",
+    }]
+    assert len(logs) == 1
+    assert "method=sg_dd" in logs[0]
+    assert "read=239.89 MB/s" in logs[0]
+
+
+def test_api_speedtest_returns_reason_when_dd_and_sg_fail(monkeypatch, client):
+    dev = _fake_device("/dev/sda", web_app._disk.PORTS[0], serial="S-FAIL")
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+
+    logs = []
+    monkeypatch.setattr(web_app._disk, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(
+        web_app._disk,
+        "speedtest_read",
+        lambda path: {
+            "speed": "no data",
+            "method": "sg_dd",
+            "reason": "block read failed; sg_io fallback failed",
+        },
+    )
+
+    res = client.post("/api/speedtest", json={"devices": [dev.path], "run_id": "run-fail"})
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert payload["results"][0]["speed"] == "no data"
+    assert payload["results"][0]["reason"] == "block read failed; sg_io fallback failed"
+    assert len(logs) == 1
+    assert "method=sg_dd" in logs[0]
+    assert "reason=block read failed; sg_io fallback failed" in logs[0]
+
+
+def test_api_speedtest_returns_reason_when_sg_device_missing(monkeypatch, client):
+    dev = _fake_device("/dev/sda", web_app._disk.PORTS[0], serial="S-NOSG")
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+
+    logs = []
+    monkeypatch.setattr(web_app._disk, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(
+        web_app._disk,
+        "speedtest_read",
+        lambda path: {
+            "speed": "no data",
+            "method": "dd",
+            "reason": "block read failed; sg_io unsupported",
+        },
+    )
+
+    res = client.post("/api/speedtest", json={"devices": [dev.path], "run_id": "run-nosg"})
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert payload["results"][0]["speed"] == "no data"
+    assert payload["results"][0]["reason"] == "block read failed; sg_io unsupported"
+    assert len(logs) == 1
+    assert "method=dd" in logs[0]
+    assert "reason=block read failed; sg_io unsupported" in logs[0]
 
 
 def test_api_zeroed_scan_updates_cache_and_discover_overlay(monkeypatch, client):
     port = web_app._disk.PORTS[1]
     dev = _fake_device("/dev/sdb", port, serial="S-002")
 
-    monkeypatch.setattr(web_app._disk, "discover", lambda: [dev])
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
     monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
     monkeypatch.setattr(web_app._disk, "enrich_fmt_status", lambda devices: None)
     monkeypatch.setattr(web_app._disk, "_is_disk_zeroed", lambda path: "data")
@@ -184,7 +297,7 @@ def test_api_zeroed_scan_updates_cache_and_discover_overlay(monkeypatch, client)
 def test_api_zeroed_scan_skips_when_requested_path_formatting(monkeypatch, client):
     port = web_app._disk.PORTS[2]
     dev = _fake_device("/dev/sdc", port, serial="S-003")
-    monkeypatch.setattr(web_app._disk, "discover", lambda: [dev])
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
     monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
 
     with web_app._progress_lock:
@@ -204,7 +317,7 @@ def test_api_zeroed_scan_skips_when_requested_path_formatting(monkeypatch, clien
 def test_api_zeroed_scan_returns_partial_for_mixed_formatting(monkeypatch, client):
     dev_a = _fake_device("/dev/sde", web_app._disk.PORTS[0], serial="S-101")
     dev_b = _fake_device("/dev/sdf", web_app._disk.PORTS[1], serial="S-102")
-    monkeypatch.setattr(web_app._disk, "discover", lambda: [dev_a, dev_b])
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev_a, dev_b]))
     monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
 
     def fake_zeroed(path):
@@ -232,7 +345,7 @@ def test_format_start_invalidates_zeroed_cache(monkeypatch, client):
     port = web_app._disk.PORTS[3]
     dev = _fake_device("/dev/sdd", port, serial="S-004")
 
-    monkeypatch.setattr(web_app._disk, "discover", lambda: [dev])
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
     monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
     monkeypatch.setattr(web_app._disk, "prep_for_format", lambda path: None)
     monkeypatch.setattr(web_app._disk, "sg_device", lambda path: "/dev/sg-test")
@@ -257,6 +370,37 @@ def test_format_start_invalidates_zeroed_cache(monkeypatch, client):
 
     with web_app._zeroed_cache_lock:
         assert len(web_app._zeroed_cache) == 0
+
+
+def test_api_format_poll_skips_discover_when_states_already_tracked(monkeypatch, client):
+    dev = _fake_device("/dev/sda", web_app._disk.PORTS[0], serial="S-poll-existing")
+    discover_calls = []
+
+    with web_app._progress_lock:
+        web_app._progress_states[dev.path] = web_app._disk.DevState(dev)
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev], discover_calls))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: setattr(state, "status", "waiting"))
+
+    res = client.post("/api/format/poll", json={"devices": [dev.path]})
+    assert res.status_code == 200
+    assert discover_calls == []
+
+
+def test_api_format_poll_seeds_missing_state_with_fast_discover(monkeypatch, client):
+    dev = _fake_device("/dev/sdb", web_app._disk.PORTS[1], serial="S-poll-seed")
+    discover_calls = []
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev], discover_calls))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: setattr(state, "status", "waiting"))
+
+    res = client.post("/api/format/poll", json={"devices": [dev.path]})
+    assert res.status_code == 200
+    assert discover_calls == [False]
+    payload = res.get_json()
+    assert payload["devices"][0]["path"] == dev.path
 
 
 def test_api_logs_default_limit_returns_pagination_metadata(monkeypatch, tmp_path, client):

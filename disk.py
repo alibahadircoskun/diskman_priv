@@ -231,8 +231,9 @@ def _discover_from_sysfs() -> list[Device]:
 
     return devices
 
-def discover() -> list[Device]:
-    _settle_udev()
+def discover(*, settle: bool = True) -> list[Device]:
+    if settle:
+        _settle_udev()
     devices = _discover_from_sysfs()
     if not devices:
         seen: set[str] = set()
@@ -480,12 +481,177 @@ def _health_color(health_str: str) -> str:
         return dim(health_str)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_SPEEDTEST_DD_TIMEOUT_SEC = 60
+_SPEEDTEST_SG_TIMEOUT_SEC = 60
+_SPEEDTEST_SG_COUNT = 2097152  # 1 GiB at 512-byte logical sectors
+_SPEEDTEST_UNAVAILABLE = {"?", "timeout", "no data", "error"}
+_SPEEDTEST_FALLBACK_SPEEDS = {"?", "no data", "error"}
 
 def _visible_len(text: str) -> int:
     return len(_ANSI_RE.sub("", text))
 
 def _pad(text: str, width: int) -> str:
     return text + (" " * max(0, width - _visible_len(text)))
+
+
+def speedtest_is_unavailable(speed: str | None) -> bool:
+    return str(speed or "").strip().lower() in _SPEEDTEST_UNAVAILABLE
+
+
+def _speedtest_result(speed: str, *, method: str | None = None, reason: str | None = None) -> dict[str, str | None]:
+    normalized_reason = " ".join(str(reason).split()) if reason else None
+    return {"speed": speed, "method": method, "reason": normalized_reason}
+
+
+def _speedtest_disk_size(path: str) -> int:
+    try:
+        r = subprocess.run(
+            ["blockdev", "--getsize64", path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r.returncode != 0:
+            return 0
+        return int(r.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def _parse_dd_speed_output(stderr: str) -> str | None:
+    text = stderr or ""
+    m_bytes = re.search(r"^(\d+) bytes", text, re.M)
+    if m_bytes and int(m_bytes.group(1)) == 0:
+        return "no data"
+    m = re.search(r"([\d.]+)\s*(GB/s|MB/s|kB/s)", text)
+    if not m:
+        return None
+    return f"{m.group(1)} {m.group(2)}"
+
+
+def _parse_sg_dd_speed_output(output: str) -> str | None:
+    text = output or ""
+    m = re.search(r"at\s+([\d.]+)\s*(GB|MB|kB)/(?:sec|s)\b", text)
+    if not m:
+        return None
+    return f"{m.group(1)} {m.group(2)}/s"
+
+
+def _run_dd_speedtest(path: str) -> dict[str, str | None]:
+    try:
+        r = subprocess.run(
+            ["dd", f"if={path}", "of=/dev/null", "bs=4M", "count=256", "iflag=direct"],
+            capture_output=True,
+            text=True,
+            timeout=_SPEEDTEST_DD_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        return _speedtest_result("timeout", method="dd", reason="block read timed out")
+    except OSError:
+        return _speedtest_result("error", method="dd", reason="block read command failed")
+
+    speed = _parse_dd_speed_output(r.stderr or "")
+    if speed == "no data":
+        return _speedtest_result(speed, method="dd", reason="block read failed")
+    if speed:
+        return _speedtest_result(speed, method="dd")
+    if r.returncode != 0:
+        return _speedtest_result("error", method="dd", reason="block read failed")
+    return _speedtest_result("?", method="dd", reason="block read speed unavailable")
+
+
+def _run_sg_dd_speedtest(path: str) -> dict[str, str | None]:
+    if not shutil.which("sg_dd"):
+        return _speedtest_result("error", method="sg_dd", reason="sg_io fallback unavailable")
+
+    sg_path = sg_device(path)
+    if not sg_path:
+        return _speedtest_result("error", method="sg_dd", reason="sg_io unsupported")
+
+    try:
+        r = subprocess.run(
+            [
+                "sg_dd",
+                f"if={sg_path}",
+                "of=/dev/null",
+                "blk_sgio=1",
+                "cdbsz=10",
+                "bs=512",
+                "bpt=512",
+                f"count={_SPEEDTEST_SG_COUNT}",
+                "time=1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_SPEEDTEST_SG_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        return _speedtest_result("timeout", method="sg_dd", reason="sg_io fallback timed out")
+    except OSError:
+        return _speedtest_result("error", method="sg_dd", reason="sg_io fallback failed")
+
+    output = "\n".join(part for part in (r.stdout, r.stderr) if part)
+    speed = _parse_sg_dd_speed_output(output)
+    if speed:
+        return _speedtest_result(speed, method="sg_dd")
+    if r.returncode != 0:
+        return _speedtest_result("error", method="sg_dd", reason="sg_io fallback failed")
+    return _speedtest_result("?", method="sg_dd", reason="sg_io fallback unavailable")
+
+
+def speedtest_read(path: str) -> dict[str, str | None]:
+    if _speedtest_disk_size(path) == 0:
+        return _speedtest_result(
+            "no data",
+            reason=f"disk reports 0 bytes - rescan needed (blockdev --rereadpt {path})",
+        )
+
+    primary = _run_dd_speedtest(path)
+    primary_speed = str(primary.get("speed") or "?")
+    if primary_speed not in _SPEEDTEST_FALLBACK_SPEEDS:
+        return primary
+
+    fallback = _run_sg_dd_speedtest(path)
+    fallback_speed = str(fallback.get("speed") or "?")
+    if not speedtest_is_unavailable(fallback_speed):
+        return fallback
+
+    reason_parts = [primary.get("reason"), fallback.get("reason")]
+    reason = "; ".join(part for part in reason_parts if part)
+
+    final_method = primary.get("method")
+    if fallback.get("reason") not in {"sg_io unsupported", "sg_io fallback unavailable"}:
+        final_method = fallback.get("method")
+
+    return _speedtest_result(primary_speed, method=final_method, reason=reason)
+
+
+def format_speedtest_log(
+    *,
+    serial: str,
+    device: str,
+    slot: int | str,
+    speed: str,
+    run_id: str | None = None,
+    method: str | None = None,
+    reason: str | None = None,
+) -> str:
+    parts = ["SPEEDTEST"]
+    if run_id:
+        parts.append(f"run={run_id}")
+    if method:
+        parts.append(f"method={method}")
+    if reason:
+        parts.append(f"reason={reason}")
+    parts.extend(
+        [
+            f"serial={serial or '?'}",
+            f"dev={device or '?'}",
+            f"slot={slot}",
+            f"read={speed or '?'}",
+        ]
+    )
+    return " ".join(parts)
 
 def print_table(devices: list[Device], show_health: bool = True) -> None:
     idx_w, dev_w, size_w, fmt_w, hlth_w, ser_w, mdl_w, slot_w = 4, 12, 8, 5, 8, 22, 20, 4
@@ -1144,63 +1310,47 @@ def cmd_speedtest(args: argparse.Namespace) -> bool:
 
     print()
 
-    def _disk_size(path: str) -> int:
-        r = subprocess.run(["blockdev", "--getsize64", path], capture_output=True, text=True, timeout=30)
-        try:
-            return int(r.stdout.strip())
-        except ValueError:
-            return 0
-
-    def _run_read(path: str) -> str:
-        try:
-            r = subprocess.run(
-                ["dd", f"if={path}", "of=/dev/null", "bs=4M", "count=256", "iflag=direct"],
-                capture_output=True, text=True, timeout=30,
-            )
-        except subprocess.TimeoutExpired:
-            return "timeout"
-        m_bytes = re.search(r"^(\d+) bytes", r.stderr, re.M)
-        if m_bytes and int(m_bytes.group(1)) == 0:
-            return "no data"
-        m = re.search(r"([\d.]+)\s*(GB/s|MB/s|kB/s)", r.stderr)
-        return f"{m.group(1)} {m.group(2)}" if m else "?"
-
     def _spd_col(spd: str) -> str:
-        if spd in ("?", "timeout", "no data"):
+        if speedtest_is_unavailable(spd):
             return bred(spd)
         m = re.match(r"([\d.]+)", spd)
         if not m:
             return ylw(spd)
         return bgrn(spd) if float(m.group(1)) >= 100 else ylw(spd)
 
-    results: list[tuple[Device, str]] = []
+    results: list[tuple[Device, dict[str, str | None]]] = []
     for i, d in enumerate(selected, 1):
         print(f"  {cyn(f'[{i}/{len(selected)}]')}  {d.path}  Slot {d.slot}")
 
-        if _disk_size(d.path) == 0:
-            print(f"    {bred('disk reports 0 bytes — rescan needed (blockdev --rereadpt ' + d.path + ')')}")
-            results.append((d, "no data"))
-            continue
-
         print(f"    read (1 GiB) ...", end=" ", flush=True)
-        spd = _run_read(d.path)
+        result = speedtest_read(d.path)
+        spd = str(result.get("speed") or "?")
         print(_spd_col(spd))
-        results.append((d, spd))
+        reason = str(result.get("reason") or "").strip()
+        if reason and speedtest_is_unavailable(spd):
+            print(f"      {dim(reason)}")
+        results.append((d, result))
 
     if len(results) > 1:
         print(f"\n  {bold('Summary:')}")
         print(bold(f"    {'Slot':<6}  {'Device':<12}  {'Read':>12}"))
-        for d, spd in results:
+        for d, result in results:
+            spd = str(result.get("speed") or "?")
             spd_str = _spd_col(spd)
             spd_pad = " " * max(0, 12 - _visible_len(spd_str))
             print(f"    {str(d.slot):<6}  {d.path:<12}  {spd_pad}{spd_str}")
 
-    log(
-        "SPEEDTEST " + " ".join(
-            f"serial={d.serial or '?'} dev={d.path} slot={d.slot} read={spd}"
-            for d, spd in results
+    for d, result in results:
+        log(
+            format_speedtest_log(
+                serial=d.serial or "?",
+                device=d.path,
+                slot=d.slot,
+                speed=str(result.get("speed") or "?"),
+                method=result.get("method"),
+                reason=result.get("reason"),
+            )
         )
-    )
     return True
 
 def cmd_debug_zero(args: argparse.Namespace) -> bool:
