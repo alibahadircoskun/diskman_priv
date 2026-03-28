@@ -134,6 +134,73 @@ def test_api_health_returns_409_when_format_active(client):
     assert active_path in payload["active_paths"]
 
 
+def test_health_cache_hit_when_path_and_serial_match():
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-100")
+    cached.health = "96"
+    web_app._store_health_cache([cached])
+
+    current = _fake_device("/dev/sda", port, serial="s-100")
+    current.health = "?"
+
+    hits, age = web_app._apply_health_cache([current])
+    assert hits == 1
+    assert age >= 0
+    assert current.health == "96"
+
+
+def test_health_cache_miss_when_serial_changed_for_same_path():
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-100")
+    cached.health = "96"
+    web_app._store_health_cache([cached])
+
+    swapped = _fake_device("/dev/sda", port, serial="S-200")
+    swapped.health = "?"
+
+    hits, _age = web_app._apply_health_cache([swapped])
+    assert hits == 0
+    assert swapped.health == "?"
+
+
+def test_health_cache_miss_when_current_serial_blank():
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-100")
+    cached.health = "96"
+    web_app._store_health_cache([cached])
+
+    unknown = _fake_device("/dev/sda", port, serial="")
+    unknown.health = "?"
+
+    hits, _age = web_app._apply_health_cache([unknown])
+    assert hits == 0
+    assert unknown.health == "?"
+
+
+def test_api_health_busy_does_not_return_cached_data_for_serial_mismatch(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-old")
+    cached.health = "93"
+    web_app._store_health_cache([cached])
+
+    current = _fake_device("/dev/sda", port, serial="S-new")
+    current.health = "?"
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([current]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+
+    locked = web_app._health_scan_lock.acquire(blocking=False)
+    assert locked is True
+    try:
+        res = client.post("/api/health", json={"devices": [current.path]})
+    finally:
+        web_app._health_scan_lock.release()
+
+    assert res.status_code == 409
+    payload = res.get_json()
+    assert "already running" in payload["error"].lower()
+
+
 def test_api_speedtest_returns_409_for_requested_active_path(client):
     active_path = "/dev/sdu"
     with web_app._progress_lock:
@@ -401,6 +468,41 @@ def test_api_format_poll_seeds_missing_state_with_fast_discover(monkeypatch, cli
     assert discover_calls == [False]
     payload = res.get_json()
     assert payload["devices"][0]["path"] == dev.path
+
+
+def test_api_format_poll_refreshes_tracked_terminal_state(monkeypatch, client):
+    stale_dev = _fake_device("/dev/sdg", web_app._disk.PORTS[2], serial="S-poll-stale")
+    fresh_dev = _fake_device("/dev/sdg", web_app._disk.PORTS[0], serial="S-poll-fresh")
+    discover_calls = []
+
+    with web_app._progress_lock:
+        stale_state = web_app._disk.DevState(stale_dev)
+        stale_state.status = "done_nostart"
+        stale_state.ever_started = True
+        stale_state.progress = 100.0
+        web_app._progress_states[stale_dev.path] = stale_state
+
+    polled_states = []
+
+    def _mark_waiting(state):
+        polled_states.append(state)
+        state.status = "waiting"
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([fresh_dev], discover_calls))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app._disk, "_poll", _mark_waiting)
+
+    res = client.post("/api/format/poll", json={"devices": [stale_dev.path]})
+    assert res.status_code == 200
+    assert discover_calls == [False]
+
+    payload = res.get_json()
+    assert payload["devices"][0]["path"] == stale_dev.path
+    assert payload["devices"][0]["status"] == "waiting"
+
+    refreshed_state = web_app._progress_states[stale_dev.path]
+    assert refreshed_state is polled_states[0]
+    assert refreshed_state is not stale_state
 
 
 def test_api_logs_default_limit_returns_pagination_metadata(monkeypatch, tmp_path, client):

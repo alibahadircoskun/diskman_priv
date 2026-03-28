@@ -102,7 +102,7 @@ _format_procs_lock = threading.Lock()
 _health_scan_lock = threading.Lock()
 _health_cache_lock = threading.Lock()
 _health_cache_at = 0.0
-_health_cache_by_path: dict[str, str] = {}
+_health_cache_by_path: dict[str, dict[str, str]] = {}
 
 # Zeroed scan cache for on-demand probes.
 _zeroed_cache_lock = threading.Lock()
@@ -274,17 +274,41 @@ def _apply_health_cache(devices: list[_disk.Device]) -> tuple[int, float]:
 
     hits = 0
     for dev in devices:
-        cached = cache.get(dev.path)
-        if cached is None:
+        path = (dev.path or "").strip()
+        if not path:
             continue
-        dev.health = cached
+        serial_norm = str(dev.serial or "").strip().upper()
+        if not serial_norm:
+            continue
+        cached = cache.get(path)
+        if not isinstance(cached, dict):
+            continue
+        cached_serial = str(cached.get("serial", "")).strip().upper()
+        if not cached_serial or cached_serial != serial_norm:
+            continue
+        cached_health = cached.get("health")
+        if cached_health is None or cached_health == "":
+            continue
+        dev.health = str(cached_health)
         hits += 1
     return hits, age
 
 
 def _store_health_cache(devices: list[_disk.Device]) -> None:
     global _health_cache_at, _health_cache_by_path
-    snapshot = {d.path: d.health for d in devices if d.path}
+    snapshot: dict[str, dict[str, str]] = {}
+    for dev in devices:
+        path = (dev.path or "").strip()
+        serial_norm = str(dev.serial or "").strip().upper()
+        if not path or not serial_norm:
+            continue
+        health = dev.health
+        if health is None or health == "":
+            continue
+        snapshot[path] = {
+            "health": str(health),
+            "serial": serial_norm,
+        }
     with _health_cache_lock:
         _health_cache_by_path = snapshot
         _health_cache_at = time.monotonic()
@@ -843,16 +867,23 @@ def api_format_poll():
         return jsonify({"error": "Polling cancelled by another session."}), 409
 
     # Allow monitor-only sessions (without /api/format/start) by lazily
-    # creating progress state for currently discovered devices, but skip
-    # rediscovery entirely when all requested paths are already tracked.
+    # creating progress state for currently discovered devices. Also refresh
+    # tracked terminal states so stale sessions do not force immediate
+    # done/not-started results on a newly started monitor run.
     missing_paths: list[str] = []
+    refresh_paths: list[str] = []
     with _progress_lock:
         for path in device_paths:
-            if path not in _progress_states:
+            state = _progress_states.get(path)
+            if state is None:
                 missing_paths.append(path)
+            elif state.status in _TERMINAL_FORMAT_STATUSES:
+                refresh_paths.append(path)
 
     by_path: dict[str, _disk.Device] = {}
-    if missing_paths:
+    discover_paths = list(dict.fromkeys(missing_paths + refresh_paths))
+    refresh_set = set(refresh_paths)
+    if discover_paths:
         discovered = _disk.discover(settle=False)
         _disk.enrich_lsblk(discovered)
         by_path = {d.path: d for d in discovered}
@@ -861,7 +892,8 @@ def api_format_poll():
     errors = []
     with _progress_lock:
         for path in device_paths:
-            if path not in _progress_states:
+            state = _progress_states.get(path)
+            if state is None or path in refresh_set:
                 dev = by_path.get(path)
                 if dev is None:
                     errors.append({"path": path, "error": "device not found"})
