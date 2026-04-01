@@ -118,8 +118,8 @@ _FORMAT_IN_PROGRESS_RE = re.compile(
 # Helpers
 # ---------------------------------------------------------------------------
 
-def device_to_dict(d: _disk.Device) -> dict:
-    return {
+def device_to_dict(d: _disk.Device, *, include_output: bool = False) -> dict:
+    payload = {
         "path": d.path,
         "port": d.port,
         "slot": d.slot,
@@ -130,6 +130,10 @@ def device_to_dict(d: _disk.Device) -> dict:
         "fmt_status": d.fmt_status,
         "zeroed": d.zeroed,
     }
+    if include_output:
+        payload["hdsentinel_output"] = d.hdsentinel_output
+        payload["smartctl_output"] = d.smartctl_output
+    return payload
 
 
 def devstate_to_dict(s: _disk.DevState) -> dict:
@@ -264,7 +268,38 @@ def _apply_zeroed_cache(devices: list[_disk.Device]) -> None:
             dev.zeroed = cached
 
 
-def _apply_health_cache(devices: list[_disk.Device]) -> tuple[int, float]:
+def _read_smartctl_output(path: str) -> str:
+    smartctl = _disk.shutil.which("smartctl")
+    if not smartctl:
+        return "smartctl is not available on this server."
+
+    fallback_payload = ""
+    for cmd in (
+        [smartctl, "-a", "-d", "scsi", path],
+        [smartctl, "-a", path],
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return f"{' '.join(cmd)}\nTimed out after 30s."
+        except OSError as exc:
+            fallback_payload = str(exc)
+            continue
+
+        stdout = (r.stdout or "").strip()
+        stderr = (r.stderr or "").strip()
+        payload = "\n".join(part for part in (stdout, stderr) if part).strip()
+        if stdout:
+            return payload
+        if r.returncode == 0 and payload:
+            return payload
+        if payload and not fallback_payload:
+            fallback_payload = payload
+
+    return fallback_payload or f"smartctl returned no output for {path}."
+
+
+def _apply_health_cache(devices: list[_disk.Device], *, require_output: bool = False) -> tuple[int, float]:
     """Apply cached health values to devices, returning (hits, cache_age_sec)."""
     with _health_cache_lock:
         if not _health_cache_by_path:
@@ -289,13 +324,25 @@ def _apply_health_cache(devices: list[_disk.Device]) -> tuple[int, float]:
         cached_health = cached.get("health")
         if cached_health is None or cached_health == "":
             continue
+        cached_output = cached.get("output")
+        cached_smartctl = cached.get("smartctl_output")
+        if require_output and (
+                cached_output is None or cached_output == ""
+                or cached_smartctl is None or cached_smartctl == ""
+        ):
+            continue
         dev.health = str(cached_health)
+        dev.hdsentinel_output = "" if cached_output is None else str(cached_output)
+        dev.smartctl_output = "" if cached_smartctl is None else str(cached_smartctl)
         hits += 1
     return hits, age
 
 
 def _store_health_cache(devices: list[_disk.Device]) -> None:
     global _health_cache_at, _health_cache_by_path
+    with _health_cache_lock:
+        previous = dict(_health_cache_by_path)
+
     snapshot: dict[str, dict[str, str]] = {}
     for dev in devices:
         path = (dev.path or "").strip()
@@ -305,10 +352,24 @@ def _store_health_cache(devices: list[_disk.Device]) -> None:
         health = dev.health
         if health is None or health == "":
             continue
+        output = str(getattr(dev, "hdsentinel_output", "") or "").strip()
+        smartctl_output = str(getattr(dev, "smartctl_output", "") or "").strip()
+        prev = previous.get(path)
+        if (not output and isinstance(prev, dict)
+                and str(prev.get("serial", "")).strip().upper() == serial_norm):
+            output = str(prev.get("output", "") or "").strip()
+        if (not smartctl_output and isinstance(prev, dict)
+                and str(prev.get("serial", "")).strip().upper() == serial_norm):
+            smartctl_output = str(prev.get("smartctl_output", "") or "").strip()
+
         snapshot[path] = {
             "health": str(health),
             "serial": serial_norm,
         }
+        if output:
+            snapshot[path]["output"] = output
+        if smartctl_output:
+            snapshot[path]["smartctl_output"] = smartctl_output
     with _health_cache_lock:
         _health_cache_by_path = snapshot
         _health_cache_at = time.monotonic()
@@ -555,6 +616,8 @@ def api_missing():
 def api_health():
     data = request.get_json(silent=True) or {}
     raw_paths = data.get("devices", [])
+    include_output = bool(data.get("include_output"))
+    force_refresh = bool(data.get("force_refresh"))
     if raw_paths is None:
         raw_paths = []
     if not isinstance(raw_paths, list):
@@ -576,11 +639,11 @@ def api_health():
         _disk.enrich_lsblk(devices)
 
         # Fast-path: return very recent cache to avoid repeated long scans.
-        cached_hits, cache_age = _apply_health_cache(devices)
-        if (_HEALTH_CACHE_TTL_SEC > 0 and cached_hits == len(devices)
+        cached_hits, cache_age = _apply_health_cache(devices, require_output=include_output)
+        if (not force_refresh and _HEALTH_CACHE_TTL_SEC > 0 and cached_hits == len(devices)
                 and cache_age <= _HEALTH_CACHE_TTL_SEC):
             return jsonify({
-                "devices": [device_to_dict(d) for d in devices],
+                "devices": [device_to_dict(d, include_output=include_output) for d in devices],
                 "rc": 0,
                 "elapsed": 0,
                 "cached": True,
@@ -589,10 +652,12 @@ def api_health():
             })
 
         if not _health_scan_lock.acquire(blocking=False):
-            cached_hits, cache_age = _apply_health_cache(devices)
+            if force_refresh:
+                return jsonify({"error": "Health scan already running. Please retry shortly."}), 409
+            cached_hits, cache_age = _apply_health_cache(devices, require_output=include_output)
             if cached_hits == len(devices) and cached_hits > 0:
                 return jsonify({
-                    "devices": [device_to_dict(d) for d in devices],
+                    "devices": [device_to_dict(d, include_output=include_output) for d in devices],
                     "rc": 0,
                     "elapsed": 0,
                     "cached": True,
@@ -607,7 +672,9 @@ def api_health():
                 return jsonify({"error": f"HDSentinel not found at {_disk.HDSENTINEL}"}), 500
 
             devlist = ",".join(d.port for d in devices)
-            cmd = [_disk.HDSENTINEL, "-onlydevs", devlist, "-dump"]
+            cmd = [_disk.HDSENTINEL, "-onlydevs", devlist]
+            if not include_output:
+                cmd.append("-dump")
 
             log.info("health scan started: devices=%d timeout=%ss", len(devices), _HEALTH_SCAN_TIMEOUT_SEC)
             start = time.monotonic()
@@ -630,13 +697,18 @@ def api_health():
 
             elapsed = time.monotonic() - start
             _disk._parse_hdsentinel_health(out, devices)
+            if include_output:
+                output_by_path = _disk._extract_hdsentinel_output_by_path(out, devices)
+                for d in devices:
+                    d.hdsentinel_output = output_by_path.get(d.path, "")
+                    d.smartctl_output = _read_smartctl_output(d.path)
             _store_health_cache(devices)
 
             for d in devices:
                 _disk.log(f"HEALTH slot={d.slot} dev={d.path} model={d.model} serial={d.serial} health={d.health}%")
 
             resp = {
-                "devices": [device_to_dict(d) for d in devices],
+                "devices": [device_to_dict(d, include_output=include_output) for d in devices],
                 "rc": rc,
                 "elapsed": round(elapsed, 1),
             }

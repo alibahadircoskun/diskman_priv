@@ -70,6 +70,8 @@ echo "Installing system dependencies for disk CLI/web..."
 apt-get update -qq
 apt-get install -y -qq \
     ca-certificates \
+    fio \
+    hdparm \
     python3 \
     python3-pip \
     sg3-utils \

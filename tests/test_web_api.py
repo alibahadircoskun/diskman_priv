@@ -177,6 +177,195 @@ def test_health_cache_miss_when_current_serial_blank():
     assert unknown.health == "?"
 
 
+def test_health_cache_require_output_reuses_output_when_path_and_serial_match():
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-100")
+    cached.health = "96"
+    cached.hdsentinel_output = "HDD Device slot 0: /dev/sda\nHealth       : 96 %"
+    cached.smartctl_output = "=== START OF SMART DATA SECTION ==="
+    web_app._store_health_cache([cached])
+
+    current = _fake_device("/dev/sda", port, serial="s-100")
+    current.health = "?"
+
+    hits, _age = web_app._apply_health_cache([current], require_output=True)
+    assert hits == 1
+    assert current.health == "96"
+    assert "HDD Device slot 0" in current.hdsentinel_output
+    assert "SMART DATA" in current.smartctl_output
+
+
+def test_health_cache_require_output_misses_when_serial_changed():
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-100")
+    cached.health = "96"
+    cached.hdsentinel_output = "cached output"
+    cached.smartctl_output = "cached smartctl"
+    web_app._store_health_cache([cached])
+
+    swapped = _fake_device("/dev/sda", port, serial="S-200")
+    swapped.health = "?"
+
+    hits, _age = web_app._apply_health_cache([swapped], require_output=True)
+    assert hits == 0
+    assert swapped.health == "?"
+    assert swapped.hdsentinel_output == ""
+    assert swapped.smartctl_output == ""
+
+
+def test_api_health_include_output_returns_per_device_output(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    dev = _fake_device("/dev/sda", port, serial="S-HDS")
+    calls = []
+    hds_output = (
+        f"HDD Device 0: {dev.port}\n"
+        "HDD Model ID : MODELX\n"
+        "Health       : 97 %\n"
+        "Performance  : 100 %\n"
+        "  The status of the hard disk is perfect.\n"
+    )
+    smartctl_output = "=== START OF SMART DATA SECTION ===\nSMART overall-health self-assessment test result: PASSED\n"
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app.Path, "exists", lambda self: True)
+    monkeypatch.setattr(web_app._disk.shutil, "which", lambda cmd: "/usr/bin/smartctl" if cmd == "smartctl" else None)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == web_app._disk.HDSENTINEL:
+            return SimpleNamespace(returncode=0, stdout=hds_output.encode("utf-8"))
+        if cmd[0] == "/usr/bin/smartctl":
+            return SimpleNamespace(returncode=0, stdout=smartctl_output, stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(web_app.subprocess, "run", fake_run)
+
+    res = client.post("/api/health", json={"devices": [dev.path], "include_output": True})
+
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert payload["rc"] == 0
+    assert len(payload["devices"]) == 1
+    assert payload["devices"][0]["health"] == "97"
+    assert payload["devices"][0]["hdsentinel_output"].startswith(f"HDD Device slot {dev.slot}: {dev.path}")
+    assert "SMART DATA SECTION" in payload["devices"][0]["smartctl_output"]
+    assert calls == [
+        [web_app._disk.HDSENTINEL, "-onlydevs", dev.port],
+        ["/usr/bin/smartctl", "-a", "-d", "scsi", dev.path],
+    ]
+
+
+def test_api_health_include_output_uses_cached_output(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-cache")
+    cached.health = "95"
+    cached.hdsentinel_output = f"HDD Device slot {cached.slot}: {cached.path}\nHealth       : 95 %"
+    cached.smartctl_output = "=== START OF SMART DATA SECTION ==="
+    web_app._store_health_cache([cached])
+
+    current = _fake_device("/dev/sda", port, serial="s-cache")
+    current.health = "?"
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([current]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app.subprocess, "run", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.run should not be called")))
+
+    res = client.post("/api/health", json={"devices": [current.path], "include_output": True})
+
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert payload["cached"] is True
+    assert payload["devices"][0]["health"] == "95"
+    assert "HDD Device slot" in payload["devices"][0]["hdsentinel_output"]
+    assert "SMART DATA" in payload["devices"][0]["smartctl_output"]
+
+
+def test_api_health_force_refresh_bypasses_cached_output(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    cached = _fake_device("/dev/sda", port, serial="S-refresh")
+    cached.health = "95"
+    cached.hdsentinel_output = f"HDD Device slot {cached.slot}: {cached.path}\nHealth       : 95 %"
+    cached.smartctl_output = "cached smartctl"
+    web_app._store_health_cache([cached])
+
+    current = _fake_device("/dev/sda", port, serial="S-refresh")
+    hds_output = (
+        f"HDD Device 0: {current.port}\n"
+        "Health       : 91 %\n"
+        "Performance  : 100 %\n"
+    )
+    smartctl_output = "smartctl refreshed output"
+    calls = []
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([current]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app.Path, "exists", lambda self: True)
+    monkeypatch.setattr(web_app._disk.shutil, "which", lambda cmd: "/usr/bin/smartctl" if cmd == "smartctl" else None)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == web_app._disk.HDSENTINEL:
+            return SimpleNamespace(returncode=0, stdout=hds_output.encode("utf-8"))
+        if cmd[0] == "/usr/bin/smartctl":
+            return SimpleNamespace(returncode=0, stdout=smartctl_output, stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(web_app.subprocess, "run", fake_run)
+
+    res = client.post("/api/health", json={
+        "devices": [current.path],
+        "include_output": True,
+        "force_refresh": True,
+    })
+
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert "cached" not in payload
+    assert payload["devices"][0]["health"] == "91"
+    assert payload["devices"][0]["smartctl_output"] == smartctl_output.strip()
+    assert calls == [
+        [web_app._disk.HDSENTINEL, "-onlydevs", current.port],
+        ["/usr/bin/smartctl", "-a", "-d", "scsi", current.path],
+    ]
+
+
+def test_api_health_include_output_timeout_returns_partial_data(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    dev = _fake_device("/dev/sda", port, serial="S-timeout")
+    partial = (
+        f"HDD Device 0: {dev.port}\n"
+        "Health       : 88 %\n"
+        "Performance  : 100 %\n"
+    )
+
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app.Path, "exists", lambda self: True)
+    monkeypatch.setattr(web_app._disk.shutil, "which", lambda cmd: "/usr/bin/smartctl" if cmd == "smartctl" else None)
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == web_app._disk.HDSENTINEL:
+            exc = web_app.subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0), output=partial.encode("utf-8"))
+            exc.stdout = partial.encode("utf-8")
+            raise exc
+        if cmd[0] == "/usr/bin/smartctl":
+            return SimpleNamespace(returncode=0, stdout="smartctl partial companion\n", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(web_app.subprocess, "run", fake_run)
+
+    res = client.post("/api/health", json={"devices": [dev.path], "include_output": True})
+
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert payload["timeout"] is True
+    assert payload["rc"] == 124
+    assert payload["devices"][0]["health"] == "88"
+    assert f"HDD Device slot {dev.slot}: {dev.path}" in payload["devices"][0]["hdsentinel_output"]
+    assert payload["devices"][0]["smartctl_output"] == "smartctl partial companion"
+
+
 def test_api_health_busy_does_not_return_cached_data_for_serial_mismatch(monkeypatch, client):
     port = web_app._disk.PORTS[0]
     cached = _fake_device("/dev/sda", port, serial="S-old")

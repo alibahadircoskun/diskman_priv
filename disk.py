@@ -169,6 +169,8 @@ class Device:
         self.model      = ""
         self.serial     = ""
         self.health     = "?"
+        self.hdsentinel_output = ""
+        self.smartctl_output = ""
         self.size       = ""
         self.fmt_status = ""  # logical block size in bytes, e.g. "512", "520", "528"
         self.zeroed     = ""  # "zero" if disk is zeroed, "data" if not, "" if unknown
@@ -773,12 +775,61 @@ def _slot_for_path(path: str, devices: list[Device]) -> int | str:
             return d.slot
     return "?"
 
-def _parse_hdsentinel_health(output: str, devices: list[Device]) -> None:
-    """Populate per-device health from HDSentinel text output."""
+
+def _device_lookup(devices: list[Device]) -> dict[str, Device]:
     by_key: dict[str, Device] = {}
     for d in devices:
         by_key[d.port] = d
         by_key[d.path] = d
+    return by_key
+
+
+def _extract_hdsentinel_output_by_path(output: str, devices: list[Device]) -> dict[str, str]:
+    """Return per-device HDSentinel blocks keyed by canonical device path."""
+    by_key = _device_lookup(devices)
+    results: dict[str, str] = {}
+
+    pat = re.compile(
+        r"(?ms)^HDD Device\s+\d+:\s+(?P<path>\S+)\n(?P<body>.*?)(?=^HDD Device\s+\d+:|\Z)"
+    )
+    for m in pat.finditer(output):
+        raw_path = m.group("path").strip()
+        body = m.group("body")
+        dev = by_key.get(raw_path)
+        if not dev:
+            continue
+        display_path = dev.path or raw_path
+        results[display_path] = f"HDD Device slot {dev.slot}: {display_path}\n{body}".rstrip()
+
+    if results:
+        return results
+
+    block_pat = re.compile(
+        r"(?ms)^  -- Physical Disk Information - Disk:.*?\n(?P<body>.*?)(?=^  -- Physical Disk Information - Disk:|^  -- Partition Information --|\Z)"
+    )
+    for bm in block_pat.finditer(output):
+        block = bm.group(0)
+        body = bm.group("body")
+        pm = re.search(r"(?m)^\s*Hard Disk Device.*:\s*(?P<path>/\S+)\s*$", body)
+        if not pm:
+            continue
+        raw_path = pm.group("path").strip()
+        dev = by_key.get(raw_path)
+        if not dev:
+            continue
+        display_path = dev.path or raw_path
+        rewritten = re.sub(
+            r"(?m)^(\s*Hard Disk Device.*:\s*)(/\S+)\s*$",
+            f"\\1{display_path}  (Slot {dev.slot})",
+            block,
+            count=1,
+        )
+        results[display_path] = rewritten.rstrip()
+    return results
+
+def _parse_hdsentinel_health(output: str, devices: list[Device]) -> None:
+    """Populate per-device health from HDSentinel text output."""
+    by_key = _device_lookup(devices)
 
     pat = re.compile(
         r"(?ms)^HDD Device\s+\d+:\s+(?P<path>\S+)\n(?P<body>.*?)(?=^HDD Device\s+\d+:|\Z)"

@@ -89,6 +89,7 @@ sudo disk format
 sudo disk progress
 sudo disk speedtest
 sudo disk missing
+sudo disk debug-zero /dev/sdX
 ```
 
 ## Web UI as a Service (survives shell exit)
@@ -96,6 +97,19 @@ sudo disk missing
 `setup.sh` installs system dependencies, installs pinned Python web dependencies from
 `requirements.txt`, installs/updates the `diskmanager-web` systemd service, and restarts
 it (unless `--skip-web-service` is used).
+
+Common setup flags:
+
+```bash
+# Enable diskmanager-web at boot
+sudo bash ./setup.sh --enable-web
+
+# Replace /etc/default/diskmanager-web from repo defaults
+sudo bash ./setup.sh --reset-web-env
+
+# Install CLI + dependencies only (skip service install/update)
+sudo bash ./setup.sh --skip-web-service
+```
 
 Install/update only the web service with one command:
 
@@ -125,6 +139,11 @@ installed unit so the service points to the current repo location.
 It runs a runner preflight (`run_web_service.sh --help`) and exits early if Flask
 dependencies are missing.
 
+Installed paths:
+
+- Unit: `/etc/systemd/system/diskmanager-web.service`
+- Service env file: `/etc/default/diskmanager-web` (copied first-time from `systemd/diskmanager-web.env`)
+
 Start/stop/restart/status:
 
 ```bash
@@ -152,6 +171,12 @@ Override bind address/port (either env vars or args):
 ```bash
 sudo env HOST=127.0.0.1 PORT=8890 bash ./run_web_service.sh
 sudo bash ./run_web_service.sh --host 127.0.0.1 --port 8890
+```
+
+Runner supports `PYTHON_BIN` override:
+
+```bash
+sudo env PYTHON_BIN=/usr/bin/python3 bash ./run_web_service.sh --host 0.0.0.0 --port 8880
 ```
 
 Optional boot autostart (disabled by default):

@@ -264,7 +264,7 @@
     width: 32px;
     text-align: center;
   }
-  .slots-table-actions-col { min-width: 300px; }
+  .slots-table-actions-col { min-width: 380px; }
   .slots-row-actions {
     display: flex;
     gap: 6px;
@@ -274,6 +274,92 @@
     padding: 4px 9px;
     font-size: 11px;
     line-height: 1.2;
+  }
+  .slots-hds-row td {
+    padding: 0;
+    background: transparent;
+    border-bottom: 1px solid var(--border);
+  }
+  .slots-hds-row:hover td {
+    background: transparent;
+  }
+  .slots-hds-cell {
+    padding: 0;
+  }
+  .slots-hds-panel {
+    margin: 0 12px 12px 44px;
+    background: linear-gradient(180deg, rgba(22,27,34,0.98), rgba(13,17,23,0.96));
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+    overflow: hidden;
+  }
+  .slots-hds-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255,255,255,0.02);
+  }
+  .slots-hds-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .slots-hds-meta {
+    font-size: 11px;
+    color: var(--dim);
+    text-align: right;
+  }
+  .slots-hds-body {
+    padding: 12px;
+  }
+  .slots-hds-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .slots-hds-col {
+    min-width: 0;
+  }
+  .slots-hds-col-head {
+    margin-bottom: 8px;
+    color: var(--dim);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .slots-hds-state {
+    color: var(--dim);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .slots-hds-state.error {
+    color: var(--red-bright);
+  }
+  .slots-hds-pre {
+    margin: 0;
+    max-height: 320px;
+    overflow: auto;
+    padding: 12px;
+    background: rgba(255,255,255,0.015);
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(255,255,255,0.06);
+    color: #dbe7ff;
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  @media (max-width: 960px) {
+    .slots-hds-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   .badge {
@@ -1847,6 +1933,11 @@ let primarySlot = null;
 let healthByPath = {};
 let healthSerialByPath = {};
 let healthLoadedAt = null;
+let hdsOutputState = {
+  expandedSlot: null,
+  loadingSlot: null,
+  detailsByPath: {},
+};
 
 let slotActionState = {
   runningAction: null,
@@ -1879,6 +1970,7 @@ const MONITOR_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const HEALTH_CACHE_STORAGE_KEY = 'diskmanager.health.cache.v1';
 const HEALTH_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const HEALTH_SCAN_REQUEST_TIMEOUT_MS = 95000;
+const SLOTS_TABLE_COLSPAN = 10;
 const ZEROED_SCAN_REQUEST_TIMEOUT_MS = 70000;
 let monitorSessionHydrated = false;
 let healthCacheHydrated = false;
@@ -3081,6 +3173,212 @@ function getSlotByPath(path) {
   return found ? found.slot : null;
 }
 
+function getHdsDetailForDevice(device) {
+  const d = device && typeof device === 'object' ? device : null;
+  if (!d || !d.path) return null;
+  const path = String(d.path || '').trim();
+  if (!path) return null;
+  const detail = hdsOutputState.detailsByPath[path] || null;
+  if (!detail) return null;
+  const serialNorm = normalizeSerial(d.serial);
+  const detailSerial = normalizeSerial(detail.serial);
+  if (!serialNorm || !detailSerial || serialNorm !== detailSerial) return null;
+  return detail;
+}
+
+function collapseHdsOutputIfInvalid() {
+  const expandedSlot = Number(hdsOutputState.expandedSlot);
+  if (!Number.isInteger(expandedSlot)) return;
+  const slotObj = getSlotObj(expandedSlot);
+  if (slotObj && slotObj.status === 'PRESENT' && slotObj.device && slotObj.device.path) return;
+  if (hdsOutputState.loadingSlot === expandedSlot) {
+    hdsOutputState.loadingSlot = null;
+  }
+  hdsOutputState.expandedSlot = null;
+}
+
+function formatHdsMeta(slotObj, detail) {
+  const d = slotObj && slotObj.device ? slotObj.device : null;
+  const parts = [];
+  if (slotObj && Number.isInteger(Number(slotObj.slot))) parts.push(`Slot ${slotObj.slot}`);
+  if (d && d.path) parts.push(d.path);
+  if (detail && detail.at) parts.push(`scanned ${fmtTime(detail.at)}`);
+  if (detail && Number.isFinite(Number(detail.elapsed))) parts.push(`in ${fmtDuration(Number(detail.elapsed))}`);
+  if (detail && typeof detail.rc === 'number' && detail.rc !== 0) parts.push(`exit ${detail.rc}`);
+  if (detail && detail.timeout) parts.push('partial timeout');
+  if (detail && detail.cached) {
+    const age = Number(detail.cacheAge);
+    parts.push(Number.isFinite(age) ? `cached ${Math.round(age)}s old` : 'cached');
+  }
+  return parts.join(' · ');
+}
+
+function renderHdsOutputRow(slotObj) {
+  const d = slotObj && slotObj.device ? slotObj.device : null;
+  const detail = getHdsDetailForDevice(d);
+  const loading = Number(hdsOutputState.loadingSlot) === Number(slotObj && slotObj.slot);
+  const meta = formatHdsMeta(slotObj, detail);
+
+  let bodyHtml = '<div class="slots-hds-state">No diagnostics loaded yet.</div>';
+  if (loading) {
+    bodyHtml = '<div class="slots-hds-state"><span class="spin"></span> Loading diagnostics...</div>';
+  } else if (detail && detail.error) {
+    bodyHtml = `<div class="slots-hds-state error">✗ ${escapeHtml(detail.error)}</div>`;
+  } else {
+    const hdsBody = detail && detail.output
+      ? `<pre class="slots-hds-pre">${escapeHtml(detail.output)}</pre>`
+      : `<div class="slots-hds-state">${escapeHtml((detail && detail.message) || 'No HDSentinel output returned.')}</div>`;
+    const smartctlBody = detail && detail.smartctlOutput
+      ? `<pre class="slots-hds-pre">${escapeHtml(detail.smartctlOutput)}</pre>`
+      : '<div class="slots-hds-state">No smartctl -a output returned.</div>';
+    bodyHtml = `<div class="slots-hds-grid">
+      <div class="slots-hds-col">
+        <div class="slots-hds-col-head">HDSentinel Output</div>
+        ${hdsBody}
+      </div>
+      <div class="slots-hds-col">
+        <div class="slots-hds-col-head">smartctl -a</div>
+        ${smartctlBody}
+      </div>
+    </div>`;
+  }
+
+  return `<tr class="slots-hds-row" data-slot-detail="${slotObj.slot}">
+    <td colspan="${SLOTS_TABLE_COLSPAN}" class="slots-hds-cell">
+      <div class="slots-hds-panel">
+        <div class="slots-hds-head">
+          <div class="slots-hds-title">Device Diagnostics</div>
+          <div class="slots-hds-meta">${escapeHtml(meta || 'Waiting for scan data.')}</div>
+        </div>
+        <div class="slots-hds-body">${bodyHtml}</div>
+      </div>
+    </td>
+  </tr>`;
+}
+
+function toggleHdsOutputForSlot(slot) {
+  const slotObj = getSlotObj(slot);
+  if (!slotObj || slotObj.status !== 'PRESENT' || !slotObj.device || !slotObj.device.path) return;
+  if (hdsOutputState.loadingSlot !== null) return;
+
+  if (hdsOutputState.expandedSlot === slot) {
+    hdsOutputState.expandedSlot = null;
+    renderSlotsTable();
+    return;
+  }
+
+  const path = String(slotObj.device.path || '').trim();
+  if (!path) return;
+
+  hdsOutputState.expandedSlot = slot;
+  const requestedSerial = normalizeSerial(slotObj.device.serial);
+  hdsOutputState.loadingSlot = slot;
+  hdsOutputState.detailsByPath[path] = {
+    serial: requestedSerial,
+    output: '',
+    smartctlOutput: '',
+    error: '',
+    message: '',
+    at: null,
+    elapsed: 0,
+    rc: null,
+    timeout: false,
+    cached: false,
+    cacheAge: null,
+  };
+  renderSlotsTable();
+
+  postJSON('/api/health', { devices: [path], include_output: true, force_refresh: true }, {
+    timeoutMs: HEALTH_SCAN_REQUEST_TIMEOUT_MS,
+    timeoutMessage: 'HDSentinel output timed out waiting for server response.',
+  })
+    .then(data => {
+      const devices = Array.isArray(data.devices) ? data.devices : [];
+      const now = new Date();
+      if (!devices.length) {
+        hdsOutputState.detailsByPath[path] = {
+          serial: requestedSerial,
+          output: '',
+          smartctlOutput: '',
+          error: '',
+          message: String(data.message || 'No HDSentinel output returned.'),
+          at: now,
+          elapsed: data.elapsed || 0,
+          rc: typeof data.rc === 'number' ? data.rc : null,
+          timeout: !!data.timeout,
+          cached: !!data.cached,
+          cacheAge: data.cache_age,
+        };
+        return;
+      }
+
+      devices.forEach(device => {
+        const devicePath = String(device && device.path ? device.path : '').trim();
+        if (!devicePath) return;
+        const serialNorm = normalizeSerial(device && device.serial ? device.serial : '');
+        const healthValue = device ? device.health : null;
+        if (!serialNorm || healthValue === undefined || healthValue === null || healthValue === '') {
+          delete healthByPath[devicePath];
+          delete healthSerialByPath[devicePath];
+        } else {
+          healthByPath[devicePath] = String(healthValue);
+          healthSerialByPath[devicePath] = serialNorm;
+        }
+
+        const slotNum = Number.isInteger(Number(device.slot)) ? Number(device.slot) : getSlotByPath(devicePath);
+        if (Number.isInteger(slotNum)) {
+          slotActionState.healthResults[slotNum] = {
+            health: healthValue,
+            elapsed: data.elapsed || 0,
+            rc: data.rc,
+            at: now,
+          };
+        }
+
+        hdsOutputState.detailsByPath[devicePath] = {
+          serial: serialNorm,
+          output: String(device.hdsentinel_output || '').trim(),
+          smartctlOutput: String(device.smartctl_output || '').trim(),
+          error: '',
+          message: String(data.message || ''),
+          at: now,
+          elapsed: data.elapsed || 0,
+          rc: typeof data.rc === 'number' ? data.rc : null,
+          timeout: !!data.timeout,
+          cached: !!data.cached,
+          cacheAge: data.cache_age,
+        };
+      });
+
+      healthLoadedAt = now;
+      persistHealthCache();
+      slotsData = slotsData.map(applyHealthOverlay);
+    })
+    .catch(err => {
+      const msg = friendlyApiError(err, 'Failed to load HDSentinel output.');
+      hdsOutputState.detailsByPath[path] = {
+        serial: requestedSerial,
+        output: '',
+        smartctlOutput: '',
+        error: msg,
+        message: '',
+        at: new Date(),
+        elapsed: 0,
+        rc: null,
+        timeout: false,
+        cached: false,
+        cacheAge: null,
+      };
+      showToast(`✗ ${msg}`, 'error');
+    })
+    .finally(() => {
+      if (hdsOutputState.loadingSlot === slot) {
+        hdsOutputState.loadingSlot = null;
+      }
+      renderAll();
+    });
+}
+
 function getSelectedSlotsSorted() {
   return Array.from(selectedSlots).sort((a, b) => a - b);
 }
@@ -3596,21 +3894,27 @@ function runTableActionForSlot(slot, action) {
 }
 
 function renderSlotsTable() {
+  collapseHdsOutputIfInvalid();
   const busy = !!slotActionState.runningAction && slotActionState.runningAction !== 'monitor';
   const monitorActive = monitorState.active;
+  const hdsBusy = hdsOutputState.loadingSlot !== null;
   $('slots-tbody').innerHTML = slotsData.map(s => {
     const d = s.device;
     const slot = Number(s.slot);
     const isSelected = selectedSlots.has(slot);
+    const isExpanded = hdsOutputState.expandedSlot === slot;
     const actionable = s.status === 'PRESENT' && !!(d && d.path);
     const disableHealth = !actionable || busy || monitorActive;
     const disableZeroed = !actionable || busy || monitorActive;
     const disableSpeed = !actionable || busy || monitorActive;
     const disableFormat = !actionable || busy || monitorActive;
     const disableMonitor = !actionable || busy;
+    const disableViewHds = !actionable || busy || monitorActive || hdsBusy;
+    const viewHdsLabel = isExpanded ? 'Hide HDS' : 'View HDS';
     const actionsHtml = actionable
       ? `<div class="slots-row-actions">
           <button type="button" class="btn slots-row-action-btn" data-slot="${slot}" data-action="health"${disableHealth ? ' disabled' : ''}>Health</button>
+          <button type="button" class="btn slots-row-hds-btn" data-slot="${slot}"${disableViewHds ? ' disabled' : ''}>${viewHdsLabel}</button>
           <button type="button" class="btn slots-row-action-btn" data-slot="${slot}" data-action="zeroed"${disableZeroed ? ' disabled' : ''}>Zeroed</button>
           <button type="button" class="btn slots-row-action-btn" data-slot="${slot}" data-action="speed"${disableSpeed ? ' disabled' : ''}>Speed</button>
           <button type="button" class="btn danger slots-row-action-btn" data-slot="${slot}" data-action="format"${disableFormat ? ' disabled' : ''}>Format</button>
@@ -3631,7 +3935,7 @@ function renderSlotsTable() {
         : '<span class="dim">unknown</span>')
       : '<span class="dim">—</span>';
 
-    return `<tr data-slot="${slot}" class="${isSelected ? 'slots-row-selected' : ''}">
+    const rowHtml = `<tr data-slot="${slot}" class="${isSelected ? 'slots-row-selected' : ''}">
       <td class="slots-table-select-col">
         <input type="checkbox" class="slots-row-select" data-slot="${slot}" ${isSelected ? 'checked' : ''} aria-label="Select slot ${slot}">
       </td>
@@ -3645,6 +3949,8 @@ function renderSlotsTable() {
       <td>${modelHtml}</td>
       <td>${actionsHtml}</td>
     </tr>`;
+    const detailHtml = isExpanded && actionable ? renderHdsOutputRow(s) : '';
+    return rowHtml + detailHtml;
   }).join('');
 
   const selectAll = $('slots-select-all');
@@ -4972,6 +5278,13 @@ $('slots-grid').addEventListener('click', e => {
 
 $('slots-tbody').addEventListener('click', e => {
   if (e.button !== 0) return;
+  const hdsBtn = e.target.closest('.slots-row-hds-btn');
+  if (hdsBtn) {
+    e.preventDefault();
+    const slot = Number(hdsBtn.dataset.slot);
+    toggleHdsOutputForSlot(slot);
+    return;
+  }
   const actionBtn = e.target.closest('.slots-row-action-btn');
   if (actionBtn) {
     e.preventDefault();

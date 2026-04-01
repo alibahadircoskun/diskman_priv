@@ -207,3 +207,24 @@ def test_inventory_duplicate_serial_keeps_first_and_logs_warning(monkeypatch, tm
 
     assert dev.model == "First Name"
     assert any("duplicate serial DUP001" in rec.message for rec in caplog.records)
+
+
+def test_extract_hdsentinel_output_by_path_relabels_slot_heading():
+    dev = disk.Device("/dev/sda", disk.PORTS[0])
+    output = (
+        f"HDD Device 0: {dev.port}\n"
+        "Health       : 100 %\n"
+        "Performance  : 100 %\n"
+        "  The status of the hard disk is perfect.\n"
+    )
+
+    result = disk._extract_hdsentinel_output_by_path(output, [dev])
+
+    assert result == {
+        dev.path: (
+            f"HDD Device slot {dev.slot}: {dev.path}\n"
+            "Health       : 100 %\n"
+            "Performance  : 100 %\n"
+            "  The status of the hard disk is perfect."
+        )
+    }
