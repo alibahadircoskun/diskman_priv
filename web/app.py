@@ -7,8 +7,10 @@ import argparse
 import concurrent.futures
 import datetime
 from collections import Counter
+from http.client import HTTPConnection, HTTPSConnection
 import logging
 import os
+from urllib.parse import urlencode
 import re
 import subprocess
 import sys
@@ -23,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import disk as _disk
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
@@ -113,6 +115,21 @@ _FORMAT_IN_PROGRESS_RE = re.compile(
     r"progress indication|format(?:\s+command)?\s+in\s+progress|in progress.*format|not ready.*format",
     re.I,
 )
+_COUNTER_PROXY_HOST = os.environ.get("COUNTER_PROXY_HOST", "127.0.0.1")
+_COUNTER_PROXY_PORT = max(1, int(os.environ.get("COUNTER_PROXY_PORT", "3001")))
+_COUNTER_PROXY_PREFIX = os.environ.get("COUNTER_PROXY_PREFIX", "/counter").rstrip("/") or "/counter"
+_HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -444,6 +461,48 @@ def parse_logs_pagination() -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 # Static files
 # ---------------------------------------------------------------------------
+
+def _proxy_counter():
+    upstream_path = request.path
+    query = request.query_string.decode("utf-8", errors="ignore")
+    if query:
+        upstream_path = f"{upstream_path}?{query}"
+
+    body = request.get_data()
+    headers = {
+        key: value
+        for key, value in request.headers.items()
+        if key.lower() not in _HOP_BY_HOP_HEADERS
+    }
+    headers["Host"] = f"{_COUNTER_PROXY_HOST}:{_COUNTER_PROXY_PORT}"
+    headers["X-Forwarded-For"] = request.headers.get("X-Forwarded-For", request.remote_addr or "")
+    headers["X-Forwarded-Proto"] = request.scheme
+    headers["X-Forwarded-Host"] = request.host
+
+    conn = HTTPConnection(_COUNTER_PROXY_HOST, _COUNTER_PROXY_PORT, timeout=60)
+    try:
+        conn.request(request.method, upstream_path, body=body if body else None, headers=headers)
+        upstream = conn.getresponse()
+        payload = upstream.read()
+        response = Response(payload, status=upstream.status)
+        for key, value in upstream.getheaders():
+            if key.lower() in _HOP_BY_HOP_HEADERS:
+                continue
+            response.headers[key] = value
+        return response
+    except OSError as exc:
+        log.exception("counter proxy failed")
+        return jsonify({"error": f"Inventory Counter upstream unavailable: {exc}"}), 502
+    finally:
+        conn.close()
+
+
+@app.route("/counter", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+@app.route("/counter/", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+@app.route("/counter/<path:path_suffix>", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+def proxy_counter(path_suffix: str = ""):
+    return _proxy_counter()
+
 
 @app.route("/")
 def index():
