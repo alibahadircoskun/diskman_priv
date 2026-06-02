@@ -110,6 +110,13 @@ _health_cache_by_path: dict[str, dict[str, str]] = {}
 _zeroed_cache_lock = threading.Lock()
 _zeroed_cache: dict[str, dict[str, object]] = {}
 
+# Short-lived discovery cache (used by /api/discover and /api/missing) to
+# avoid re-spawning lsblk + sg_readcap on back-to-back requests during normal
+# UI activity. Bypassed when callers request settle=True or include_zeroed=True.
+_discovery_cache: dict = {'ts': 0.0, 'result': None}
+_discovery_cache_lock = threading.Lock()
+_DISCOVERY_CACHE_TTL = 3.0
+
 _TERMINAL_FORMAT_STATUSES = {"done", "done_nostart", "failed", "lost"}
 _FORMAT_IN_PROGRESS_RE = re.compile(
     r"progress indication|format(?:\s+command)?\s+in\s+progress|in progress.*format|not ready.*format",
@@ -168,6 +175,13 @@ def devstate_to_dict(s: _disk.DevState) -> dict:
 
 
 def _get_devices_enriched(*, include_zeroed: bool = False, settle: bool = True) -> list[_disk.Device]:
+    use_cache = not settle and not include_zeroed
+    if use_cache:
+        with _discovery_cache_lock:
+            if (time.monotonic() - _discovery_cache['ts'] < _DISCOVERY_CACHE_TTL
+                    and _discovery_cache['result'] is not None):
+                return list(_discovery_cache['result'])
+
     devices = _disk.discover(settle=settle)
     if devices:
         _disk.enrich_lsblk(devices)
@@ -175,7 +189,19 @@ def _get_devices_enriched(*, include_zeroed: bool = False, settle: bool = True) 
         if include_zeroed:
             _disk.enrich_zeroed_status(devices)
         _apply_zeroed_cache(devices)
+
+    if use_cache:
+        with _discovery_cache_lock:
+            _discovery_cache['result'] = list(devices)
+            _discovery_cache['ts'] = time.monotonic()
+
     return devices
+
+
+def _invalidate_discovery_cache() -> None:
+    with _discovery_cache_lock:
+        _discovery_cache['ts'] = 0.0
+        _discovery_cache['result'] = None
 
 
 def _active_format_paths() -> set[str]:
@@ -848,6 +874,9 @@ def api_format_start():
     job_id = str(uuid.uuid4())
     with _format_jobs_lock:
         _format_jobs[job_id] = started
+
+    if started:
+        _invalidate_discovery_cache()
 
     return jsonify({"job_id": job_id, "started": started, "failed": failed})
 

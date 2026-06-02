@@ -1957,6 +1957,8 @@ let monitorState = {
   activePaths: new Set(),
   latestByPath: {},
 };
+let _lastSlotsTableKey = '';
+let _lastR510Key = '';
 let slotContextMenuState = {
   open: false,
   slot: null,
@@ -3898,6 +3900,16 @@ function renderSlotsTable() {
   const busy = !!slotActionState.runningAction && slotActionState.runningAction !== 'monitor';
   const monitorActive = monitorState.active;
   const hdsBusy = hdsOutputState.loadingSlot !== null;
+  const key = JSON.stringify({
+    slots: slotsData,
+    sel: [...selectedSlots].sort(),
+    busy, monitorActive, hdsBusy,
+    expanded: hdsOutputState.expandedSlot,
+    hdsDetails: hdsOutputState.detailsByPath,
+    monitorPaths: [...monitorState.activePaths].sort(),
+  });
+  if (key === _lastSlotsTableKey) return;
+  _lastSlotsTableKey = key;
   $('slots-tbody').innerHTML = slotsData.map(s => {
     const d = s.device;
     const slot = Number(s.slot);
@@ -3964,6 +3976,14 @@ function renderSlotsTable() {
 }
 
 function renderR510Panel() {
+  const key = JSON.stringify({
+    slots: slotsData,
+    sel: [...selectedSlots].sort(),
+    activePaths: [...monitorState.activePaths].sort(),
+    latest: monitorState.latestByPath,
+  });
+  if (key === _lastR510Key) return;
+  _lastR510Key = key;
   const bySlot = new Map(slotsData.map(s => [s.slot, s]));
   const panelOrder = [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11];
   $('slots-grid').innerHTML = panelOrder.map(slot => {

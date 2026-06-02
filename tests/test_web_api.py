@@ -20,6 +20,7 @@ def _reset_web_state():
         web_app._health_cache_at = 0.0
     with web_app._zeroed_cache_lock:
         web_app._zeroed_cache.clear()
+    web_app._invalidate_discovery_cache()
 
     yield
 
@@ -35,6 +36,7 @@ def _reset_web_state():
         web_app._health_cache_at = 0.0
     with web_app._zeroed_cache_lock:
         web_app._zeroed_cache.clear()
+    web_app._invalidate_discovery_cache()
 
 
 @pytest.fixture
