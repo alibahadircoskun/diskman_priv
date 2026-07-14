@@ -19,6 +19,9 @@ Disk management tool for SAS/SATA shelves using fixed PHY paths.
 - `util-linux` (`lsblk`, `blockdev`)
 - Python web dependencies from `requirements.txt` (pinned versions)
 - Hard Disk Sentinel Linux console binary at `/root/HDSentinel`
+- **SAS HBA must fail I/O to pulled/missing disks** (`mpt3sas.missing_delay`,
+  `scsi_mod.eh_deadline`) — otherwise a pulled disk hangs the operating process forever.
+  Set this up per host boot type before use: see [docs/sas-dstate-hang.md](docs/sas-dstate-hang.md).
 
 ## Install
 
@@ -240,6 +243,17 @@ sudo systemctl status diskmanager-web
   - Live monitor for `sg_format` state across selected disks.
 - `speedtest`
   - Runs direct read test (`dd iflag=direct`) and prints per-disk read speed.
+
+## Known Issue: stuck `D`-state processes
+
+If a SAS disk is pulled or dies while an operation is running and the HBA is not configured
+to fail I/O to missing disks, the operating process gets stuck in uninterruptible (`D`) sleep
+**forever** — it cannot be killed, load average climbs while CPU stays idle, and instances
+accumulate until reboot. This is a host/driver prerequisite, not an app bug.
+
+Fix: set `mpt3sas.missing_delay=10,10` and `scsi_mod.eh_deadline=10` system-wide. The correct
+method differs between a live-USB boot and a normal install — full runbook, diagnosis, and
+verification in [docs/sas-dstate-hang.md](docs/sas-dstate-hang.md).
 
 ## Safety
 
