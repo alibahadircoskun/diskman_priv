@@ -205,22 +205,38 @@ def _invalidate_discovery_cache() -> None:
 
 
 def _active_format_paths() -> set[str]:
-    active: set[str] = set()
-
-    with _progress_lock:
-        for path, state in _progress_states.items():
-            if state.status not in _TERMINAL_FORMAT_STATUSES:
-                active.add(path)
-
+    # Snapshot live format processes first and reap ones that have exited.
+    # Locks are kept non-nested: release _format_procs_lock before taking
+    # _progress_lock to preserve the existing lock ordering.
+    live_procs: set[str] = set()
     stale: list[str] = []
     with _format_procs_lock:
         for path, proc in _format_procs.items():
             if proc.poll() is None:
-                active.add(path)
+                live_procs.add(path)
             else:
                 stale.append(path)
         for path in stale:
             _format_procs.pop(path, None)
+
+    active: set[str] = set(live_procs)
+
+    # Reconcile tracked progress states against reality. A non-terminal state is
+    # only truly active if its format process is still alive, or a fresh poll
+    # re-confirms formatting is still in progress. This lets stale states (an
+    # interrupted monitor session, or a new disk swapped onto a reused device
+    # path) self-heal to a terminal status instead of permanently blocking
+    # health/speed/zeroed scans.
+    with _progress_lock:
+        for path, state in _progress_states.items():
+            if state.status in _TERMINAL_FORMAT_STATUSES:
+                continue
+            if path in live_procs:
+                active.add(path)
+                continue
+            _disk._poll(state)
+            if state.status not in _TERMINAL_FORMAT_STATUSES:
+                active.add(path)
 
     return active
 

@@ -124,8 +124,10 @@ def test_api_discover_uses_fast_discover_without_settle(monkeypatch, client):
     assert discover_calls == [False]
 
 
-def test_api_health_returns_409_when_format_active(client):
+def test_api_health_returns_409_when_format_active(monkeypatch, client):
     active_path = "/dev/sdu"
+    # A live/ongoing format: re-poll leaves the state non-terminal, so it blocks.
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: None)
     with web_app._progress_lock:
         web_app._progress_states[active_path] = SimpleNamespace(status="formatting")
 
@@ -134,6 +136,40 @@ def test_api_health_returns_409_when_format_active(client):
     payload = res.get_json()
     assert payload["code"] == "format_active"
     assert active_path in payload["active_paths"]
+
+
+def test_api_health_not_blocked_when_stale_state_resolves(monkeypatch, client):
+    # A lingering non-terminal state from an interrupted format (no live proc).
+    # A new disk now occupies the same path; re-polling resolves it to terminal,
+    # so health must NOT be blocked.
+    port = web_app._disk.PORTS[0]
+    dev = _fake_device("/dev/sda", port, serial="S-new-disk")
+    dev.health = "?"
+
+    stale_state = web_app._disk.DevState(dev)
+    stale_state.status = "waiting"
+    with web_app._progress_lock:
+        web_app._progress_states[dev.path] = stale_state
+
+    def _resolve_terminal(state):
+        state.status = "done"
+
+    monkeypatch.setattr(web_app._disk, "_poll", _resolve_terminal)
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app.Path, "exists", lambda self: True)
+    monkeypatch.setattr(
+        web_app.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+    )
+    monkeypatch.setattr(web_app._disk, "_parse_hdsentinel_health", lambda out, devices: None)
+
+    res = client.post("/api/health", json={"devices": [dev.path]})
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert "code" not in payload
+    assert payload["devices"][0]["path"] == dev.path
 
 
 def test_health_cache_hit_when_path_and_serial_match():
@@ -392,8 +428,9 @@ def test_api_health_busy_does_not_return_cached_data_for_serial_mismatch(monkeyp
     assert "already running" in payload["error"].lower()
 
 
-def test_api_speedtest_returns_409_for_requested_active_path(client):
+def test_api_speedtest_returns_409_for_requested_active_path(monkeypatch, client):
     active_path = "/dev/sdu"
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: None)
     with web_app._progress_lock:
         web_app._progress_states[active_path] = SimpleNamespace(status="waiting")
 
@@ -557,6 +594,7 @@ def test_api_zeroed_scan_skips_when_requested_path_formatting(monkeypatch, clien
     dev = _fake_device("/dev/sdc", port, serial="S-003")
     monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
     monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: None)
 
     with web_app._progress_lock:
         web_app._progress_states[dev.path] = SimpleNamespace(status="formatting")
@@ -582,6 +620,7 @@ def test_api_zeroed_scan_returns_partial_for_mixed_formatting(monkeypatch, clien
         return "zero" if path == dev_a.path else "data"
 
     monkeypatch.setattr(web_app._disk, "_is_disk_zeroed", fake_zeroed)
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: None)
 
     with web_app._progress_lock:
         web_app._progress_states[dev_b.path] = SimpleNamespace(status="formatting")
