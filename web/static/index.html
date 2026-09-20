@@ -80,6 +80,7 @@
 
   header h1 {
     font-size: 17px;
+    line-height: 26px;
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--cyan-bright);
@@ -102,6 +103,9 @@
     cursor: pointer;
     font-family: var(--font);
     font-size: 13px;
+    /* Integral line-height: 13px * 1.5 = 19.5px would put the sticky header — and
+       therefore every block below it — on a half-pixel row. */
+    line-height: 20px;
     font-weight: 500;
     transition:
       color var(--transition-med),
@@ -126,7 +130,6 @@
     border-radius: var(--radius-lg);
     padding: 16px;
     box-shadow: var(--shadow-sm);
-    backdrop-filter: blur(8px);
   }
   .op-section:last-child { margin-bottom: 0; }
   .op-section.section-flash {
@@ -165,6 +168,8 @@
     cursor: pointer;
     font-family: var(--font);
     font-size: 13px;
+    /* Integral line-height keeps button rows — and the boxes below them — on whole pixels. */
+    line-height: 20px;
     font-weight: 500;
     transition:
       color var(--transition-fast),
@@ -187,12 +192,13 @@
   .btn.warn { background: rgba(210,153,34,0.1); border-color: var(--yellow); color: var(--yellow-bright); }
   .btn.warn:hover { background: rgba(210,153,34,0.2); box-shadow: 0 2px 8px rgba(210,153,34,0.2); }
 
+  /* Frame drawn with inset shadows, not borders: an inset shadow is painted inside the
+     element's own pixel-snapped box, so no edge is lost when the box lands on a
+     half-pixel row. Padding absorbs the 1px/3px the borders used to occupy. */
   .statusbar {
     background: var(--bg2);
-    border: 1px solid var(--border);
-    border-left: 3px solid transparent;
     border-radius: var(--radius-sm);
-    padding: 8px 14px;
+    padding: 9px 15px 9px 17px;
     margin-bottom: 16px;
     color: var(--dim);
     font-size: 12px;
@@ -200,12 +206,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.025);
-    transition: border-color var(--transition-med), color var(--transition-med);
+    box-shadow: inset 0 0 0 1px var(--border), inset 0 1px 0 rgba(255,255,255,0.025);
+    transition: box-shadow var(--transition-med), color var(--transition-med);
   }
-  .statusbar.error   { border-color: var(--red);   border-left-color: var(--red);   color: var(--red-bright); }
-  .statusbar.success { border-color: var(--green);  border-left-color: var(--green);  color: var(--green-bright); }
-  .statusbar.info    { border-color: var(--cyan);   border-left-color: var(--cyan);   color: var(--cyan-bright); }
+  .statusbar.error   { box-shadow: inset 0 0 0 1px var(--red),   inset 3px 0 0 var(--red),   inset 0 1px 0 rgba(255,255,255,0.025); color: var(--red-bright); }
+  .statusbar.success { box-shadow: inset 0 0 0 1px var(--green), inset 3px 0 0 var(--green), inset 0 1px 0 rgba(255,255,255,0.025); color: var(--green-bright); }
+  .statusbar.info    { box-shadow: inset 0 0 0 1px var(--cyan),  inset 3px 0 0 var(--cyan),  inset 0 1px 0 rgba(255,255,255,0.025); color: var(--cyan-bright); }
 
   .spin {
     display: inline-block;
@@ -1606,7 +1612,6 @@
 <script>
 const $ = id => document.getElementById(id);
 const TERMINAL_STATUSES = new Set(['done', 'done_nostart', 'failed', 'lost']);
-const STATUS_DEDUPE_MS = 2000;
 const LOGS_PAGE_SIZE = 500;
 const TAB_SLOTS = 'slots';
 const TAB_LOGS = 'logs';
@@ -1636,15 +1641,16 @@ let lastExcelExportStamp = '';
 let lastExcelExportSuffix = 0;
 
 function setStatus(id, msg, cls) {
-  const now = Date.now();
   const prev = statusCache[id];
   const clsKey = cls || '';
-  if (prev && prev.msg === msg && prev.cls === clsKey && (now - prev.at) < STATUS_DEDUPE_MS) {
-    return;
-  }
-  statusCache[id] = { msg, cls: clsKey, at: now };
+  // Identical content: skip the rewrite entirely, otherwise the per-second elapsed
+  // updates keep destroying and recreating the spinner and repainting the whole bar.
+  if (prev && prev.msg === msg && prev.cls === clsKey) return;
+  statusCache[id] = { msg, cls: clsKey };
+
   const e = $(id);
-  e.className = 'statusbar' + (cls ? ' ' + cls : '');
+  const className = 'statusbar' + (cls ? ' ' + cls : '');
+  if (e.className !== className) e.className = className;
   e.innerHTML = msg;
 }
 
@@ -3415,10 +3421,23 @@ function getSelectedPaths(showError = false) {
   return getSelectedPresentSlots(showError).map(s => s.device.path);
 }
 
+function isFormattingPath(path) {
+  const p = String(path || '').trim();
+  return !!p && monitorState.activePaths.has(p);
+}
+
+// Health only touches the disks that are not being formatted right now.
+function getHealthEligibleSlots(selectedPresent) {
+  const slots = selectedPresent || getSelectedPresentSlots(false);
+  return slots.filter(s => !isFormattingPath(s.device.path));
+}
+
 function selectionSummary() {
+  const present = getSelectedPresentSlots(false);
   return {
     total: selectedSlots.size,
-    actionable: getSelectedPresentSlots(false).length,
+    actionable: present.length,
+    healthActionable: getHealthEligibleSlots(present).length,
   };
 }
 
@@ -3464,7 +3483,7 @@ function getSlotActionDisableState(summary) {
   return {
     busy,
     monitorActive,
-    health: blockedBySharedState,
+    health: info.healthActionable === 0 || busy,
     zeroed: blockedBySharedState,
     speed: blockedBySharedState,
     format: blockedBySharedState,
@@ -3916,12 +3935,13 @@ function renderSlotsTable() {
     const isSelected = selectedSlots.has(slot);
     const isExpanded = hdsOutputState.expandedSlot === slot;
     const actionable = s.status === 'PRESENT' && !!(d && d.path);
-    const disableHealth = !actionable || busy || monitorActive;
+    const rowFormatting = actionable && isFormattingPath(d.path);
+    const disableHealth = !actionable || busy || rowFormatting;
     const disableZeroed = !actionable || busy || monitorActive;
     const disableSpeed = !actionable || busy || monitorActive;
     const disableFormat = !actionable || busy || monitorActive;
     const disableMonitor = !actionable || busy;
-    const disableViewHds = !actionable || busy || monitorActive || hdsBusy;
+    const disableViewHds = !actionable || busy || rowFormatting || hdsBusy;
     const viewHdsLabel = isExpanded ? 'Hide HDS' : 'View HDS';
     const actionsHtml = actionable
       ? `<div class="slots-row-actions">
@@ -4269,7 +4289,7 @@ function updateActionButtons() {
     ? 'Deselect All'
     : (nPresent > 0 ? `Select Present (${nPresent})` : 'Select Present');
 
-  $('slot-run-health-btn').textContent = summary.actionable > 1 ? `Health All (${summary.actionable})` : 'Health';
+  $('slot-run-health-btn').textContent = summary.healthActionable > 1 ? `Health All (${summary.healthActionable})` : 'Health';
   $('slot-run-zeroed-btn').textContent = summary.actionable > 1 ? `Zeroed All (${summary.actionable})` : 'Zeroed';
   $('slot-run-speed-btn').textContent = summary.actionable > 1 ? `Speed Test All (${summary.actionable})` : 'Speed Test';
   $('slot-run-format-btn').textContent = summary.actionable > 1 ? `Format All (${summary.actionable})` : 'Format';
@@ -4291,7 +4311,10 @@ function updateActionButtons() {
     reason = 'Disabled: 0 actionable.';
     reasonCls = 'error';
   } else if (monitorActive) {
-    reason = 'Monitoring active. Monitor adds selected disk(s).';
+    const skipped = summary.actionable - summary.healthActionable;
+    reason = skipped > 0
+      ? `Monitoring active. Monitor adds selected disk(s). Health skips ${skipped} formatting disk(s).`
+      : 'Monitoring active. Monitor adds selected disk(s).';
     reasonCls = 'info';
   }
   hint.textContent = reason;
@@ -4568,9 +4591,21 @@ function pollMonitor(manual) {
 }
 
 function runHealthEnrichment(fromSlotAction) {
-  const selectedPresent = getSelectedPresentSlots(true);
-  if (!selectedPresent.length) return;
+  const allSelectedPresent = getSelectedPresentSlots(true);
+  if (!allSelectedPresent.length) return;
   if (globalActionBusy || slotActionState.runningAction === 'health') return;
+
+  // Disks being formatted are left alone; the rest of the selection still runs.
+  const selectedPresent = getHealthEligibleSlots(allSelectedPresent);
+  const skippedCount = allSelectedPresent.length - selectedPresent.length;
+  if (!selectedPresent.length) {
+    const msg = `Health skipped: format active on ${skippedCount} disk(s).`;
+    if (fromSlotAction) setSlotActionStatus(`ℹ ${msg}`, 'info');
+    else setStatus('slots-status', `ℹ ${msg}`, 'info');
+    showToast(`ℹ ${msg}`, 'warn');
+    recordAction(fromSlotAction ? 'Health' : 'Show Health', 'info', skippedCount, 'skipped (format active)');
+    return;
+  }
 
   if (fromSlotAction) {
     slotActionState.runningAction = 'health';
@@ -4633,14 +4668,18 @@ function runHealthEnrichment(fromSlotAction) {
       const elapsed = typeof data.elapsed === 'number' ? fmtDuration(data.elapsed) : '0s';
       const warn = typeof data.rc === 'number' && data.rc !== 0 ? ` (exit ${data.rc})` : '';
       const cacheNote = data.cached ? ` Cached (${Math.round(Number(data.cache_age || 0))}s old).` : '';
-      renderSlotsSummary(`Health shown in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}`);
+      const blockedByServer = Array.isArray(data.blocked_paths) ? data.blocked_paths.length : 0;
+      const nSkipped = skippedCount + blockedByServer;
+      const skipNote = nSkipped > 0 ? ` ${nSkipped} skipped (format active).` : '';
+      const cls = nSkipped > 0 ? 'info' : 'success';
+      renderSlotsSummary(`Health shown in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}${skipNote}`);
       if (fromSlotAction) {
-        setSlotActionStatus(`✓ Health scan done in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}`, 'success');
-        showToast(`✓ Health scan done in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}`, 'success');
-        recordAction('Health', 'success', selectedPresent.length, `done in ${elapsed}${warn}`);
+        setSlotActionStatus(`✓ Health scan done in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}${skipNote}`, cls);
+        showToast(`✓ Health scan done in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}${skipNote}`, nSkipped > 0 ? 'warn' : 'success');
+        recordAction('Health', cls, selectedPresent.length, `done in ${elapsed}${warn}${skipNote}`);
       } else {
-        showToast(`✓ Health shown in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}`, 'success');
-        recordAction('Show Health', 'success', devices.length, `done in ${elapsed}${warn}`);
+        showToast(`✓ Health shown in ${elapsed} for ${devices.length} device(s).${warn}${cacheNote}${skipNote}`, nSkipped > 0 ? 'warn' : 'success');
+        recordAction('Show Health', cls, devices.length, `done in ${elapsed}${warn}${skipNote}`);
       }
     })
     .catch(err => {
@@ -5052,21 +5091,37 @@ function runFormatForSelection() {
   });
 }
 
-function loadSlotsData() {
+function loadSlotsData(options = {}) {
   if (slotsLoading) return;
+  const forceRefresh = !!options.forceRefresh;
   closeSlotContextMenu('refresh');
   slotsLoading = true;
   setGlobalSlotButtonsDisabled(true);
-  $('slots-table-wrap').classList.add('hidden');
-  setStatus('slots-status', '<span class="spin"></span> Loading slot status...', 'info');
+  setStatus(
+    'slots-status',
+    `<span class="spin"></span> ${forceRefresh ? 'Refreshing' : 'Loading'} slot status...`,
+    'info'
+  );
 
-  // Show skeleton chassis during load
-  $('slots-panel-wrap').classList.remove('hidden');
-  $('slots-grid').innerHTML = Array.from({length: 12}, (_, i) =>
-    `<div class="r510-bay skeleton" style="min-height:62px" aria-hidden="true"></div>`
-  ).join('');
+  // Keep the current slots visible during a manual refresh. On the initial
+  // load, invalidate the render memo before replacing the chassis with a
+  // skeleton so an unchanged response cannot leave the skeleton in place.
+  const showSkeleton = !forceRefresh && slotsData.length === 0;
+  if (showSkeleton) {
+    $('slots-table-wrap').classList.add('hidden');
+    $('slots-panel-wrap').classList.remove('hidden');
+    _lastR510Key = '';
+    $('slots-grid').innerHTML = Array.from({length: 12}, () =>
+      `<div class="r510-bay skeleton" style="min-height:62px" aria-hidden="true"></div>`
+    ).join('');
+  }
 
-  fetch('/api/missing').then(r => r.json())
+  const url = forceRefresh ? '/api/missing?refresh=1' : '/api/missing';
+  fetch(url).then(async r => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`);
+    return data;
+  })
     .then(data => {
       if (data.error) throw new Error(data.error);
       restoreHealthCacheIfNeeded();
@@ -5083,7 +5138,16 @@ function loadSlotsData() {
         renderSlotActionPanel();
       });
     })
-    .catch(err => setStatus('slots-status', `✗ ${err.message}`, 'error'))
+    .catch(err => {
+      // Restore a real chassis after an initial-load failure instead of
+      // leaving non-interactive skeleton bays on screen indefinitely.
+      if (showSkeleton) {
+        _lastR510Key = '';
+        _lastSlotsTableKey = '';
+        renderAll();
+      }
+      setStatus('slots-status', `✗ ${err.message}`, 'error');
+    })
     .finally(() => {
       slotsLoading = false;
       setGlobalSlotButtonsDisabled(false);
@@ -5122,7 +5186,7 @@ function startMonitorForSelection() {
   startMonitorForPaths(paths);
 }
 
-$('slots-refresh-btn').addEventListener('click', loadSlotsData);
+$('slots-refresh-btn').addEventListener('click', () => loadSlotsData({ forceRefresh: true }));
 $('slots-health-btn').addEventListener('click', () => runHealthEnrichment(false));
 $('slot-select-present-btn').addEventListener('click', selectPresent);
 $('slot-select-invert-btn').addEventListener('click', invertSelection);

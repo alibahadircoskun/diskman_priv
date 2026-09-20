@@ -20,7 +20,6 @@ def _reset_web_state():
         web_app._health_cache_at = 0.0
     with web_app._zeroed_cache_lock:
         web_app._zeroed_cache.clear()
-    web_app._invalidate_discovery_cache()
 
     yield
 
@@ -36,7 +35,13 @@ def _reset_web_state():
         web_app._health_cache_at = 0.0
     with web_app._zeroed_cache_lock:
         web_app._zeroed_cache.clear()
-    web_app._invalidate_discovery_cache()
+
+
+@pytest.fixture(autouse=True)
+def _no_external_format_probe(monkeypatch):
+    # Keep the sg_requests probe for externally started formats off the host in tests;
+    # tests that exercise it patch this back.
+    monkeypatch.setattr(web_app, "_path_reports_format_in_progress", lambda path: False)
 
 
 @pytest.fixture
@@ -110,6 +115,56 @@ def test_api_missing_uses_fast_discover_without_settle(monkeypatch, client):
     assert discover_calls == [False]
 
 
+def test_api_missing_always_rediscovers_and_manual_refresh_settles_udev(monkeypatch, client):
+    port = web_app._disk.PORTS[0]
+    first = _fake_device("/dev/sda", port, serial="S-before-refresh")
+    refreshed = _fake_device("/dev/sdb", port, serial="S-after-refresh")
+    discover_calls = []
+    discoveries = [[first], [refreshed], [first]]
+
+    def _discover(*, settle=True):
+        discover_calls.append(settle)
+        return discoveries.pop(0)
+
+    monkeypatch.setattr(web_app._disk, "discover", _discover)
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app._disk, "enrich_fmt_status", lambda devices: None)
+
+    first_res = client.get("/api/missing")
+    second_res = client.get("/api/missing")
+    settled_res = client.get("/api/missing?refresh=1")
+
+    assert first_res.status_code == second_res.status_code == settled_res.status_code == 200
+    first_slot = next(s for s in first_res.get_json()["slots"] if s["slot"] == first.slot)
+    second_slot = next(s for s in second_res.get_json()["slots"] if s["slot"] == first.slot)
+    settled_slot = next(s for s in settled_res.get_json()["slots"] if s["slot"] == first.slot)
+    assert first_slot["device"]["serial"] == "S-before-refresh"
+    assert second_slot["device"]["serial"] == "S-after-refresh"
+    assert settled_slot["device"]["serial"] == "S-before-refresh"
+    assert discover_calls == [False, False, True]
+
+
+def test_zeroed_cache_does_not_leak_to_hot_swapped_disk_on_same_path():
+    port = web_app._disk.PORTS[0]
+    old_disk = _fake_device("/dev/sda", port, serial="S-old")
+    new_disk = _fake_device("/dev/sda", port, serial="S-new")
+
+    web_app._store_zeroed_cache(old_disk.path, old_disk.serial, "zero")
+    web_app._apply_zeroed_cache([new_disk])
+
+    assert new_disk.zeroed == ""
+
+
+def test_zeroed_cache_requires_same_path_and_serial():
+    old_disk = _fake_device("/dev/sda", web_app._disk.PORTS[0], serial="S-same")
+    moved_disk = _fake_device("/dev/sdb", web_app._disk.PORTS[1], serial="S-same")
+
+    web_app._store_zeroed_cache(old_disk.path, old_disk.serial, "zero")
+    web_app._apply_zeroed_cache([moved_disk])
+
+    assert moved_disk.zeroed == ""
+
+
 def test_api_discover_uses_fast_discover_without_settle(monkeypatch, client):
     port = web_app._disk.PORTS[0]
     dev = _fake_device("/dev/sda", port, serial="S-fast-discover")
@@ -124,18 +179,92 @@ def test_api_discover_uses_fast_discover_without_settle(monkeypatch, client):
     assert discover_calls == [False]
 
 
-def test_api_health_returns_409_when_format_active(monkeypatch, client):
-    active_path = "/dev/sdu"
+def test_api_health_returns_409_when_every_requested_path_is_formatting(monkeypatch, client):
+    dev = _fake_device("/dev/sdu", web_app._disk.PORTS[0], serial="S-900")
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([dev]))
     # A live/ongoing format: re-poll leaves the state non-terminal, so it blocks.
     monkeypatch.setattr(web_app._disk, "_poll", lambda state: None)
     with web_app._progress_lock:
-        web_app._progress_states[active_path] = SimpleNamespace(status="formatting")
+        web_app._progress_states[dev.path] = SimpleNamespace(status="formatting")
 
-    res = client.post("/api/health", json={"devices": [active_path]})
+    res = client.post("/api/health", json={"devices": [dev.path]})
     assert res.status_code == 409
     payload = res.get_json()
     assert payload["code"] == "format_active"
-    assert active_path in payload["active_paths"]
+    assert dev.path in payload["active_paths"]
+
+
+def _stub_hdsentinel(monkeypatch, calls):
+    monkeypatch.setattr(web_app._disk, "enrich_lsblk", lambda devices: None)
+    monkeypatch.setattr(web_app.Path, "exists", lambda self: True)
+
+    def _run(cmd, *a, **k):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(web_app.subprocess, "run", _run)
+    monkeypatch.setattr(web_app._disk, "_parse_hdsentinel_health", lambda out, devices: None)
+
+
+def test_api_health_scans_idle_disks_when_another_disk_is_formatting(monkeypatch, client):
+    idle = _fake_device("/dev/sde", web_app._disk.PORTS[0], serial="S-101")
+    formatting = _fake_device("/dev/sdf", web_app._disk.PORTS[1], serial="S-102")
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([idle, formatting]))
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: None)
+    calls = []
+    _stub_hdsentinel(monkeypatch, calls)
+
+    with web_app._progress_lock:
+        web_app._progress_states[formatting.path] = SimpleNamespace(status="formatting")
+
+    res = client.post("/api/health", json={"devices": [idle.path, formatting.path]})
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert [d["path"] for d in payload["devices"]] == [idle.path]
+    assert payload["code"] == "format_active"
+    assert payload["blocked_paths"] == [formatting.path]
+    assert payload["errors"] == [
+        {"path": formatting.path, "error": "format active", "code": "format_active"}
+    ]
+
+    # HDSentinel must never be pointed at the disk being formatted.
+    devlists = [cmd[cmd.index("-onlydevs") + 1] for cmd in calls if "-onlydevs" in cmd]
+    assert devlists == [idle.port]
+
+
+def test_api_health_without_requested_devices_skips_only_formatting_disk(monkeypatch, client):
+    idle = _fake_device("/dev/sde", web_app._disk.PORTS[0], serial="S-201")
+    formatting = _fake_device("/dev/sdf", web_app._disk.PORTS[1], serial="S-202")
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([idle, formatting]))
+    monkeypatch.setattr(web_app._disk, "_poll", lambda state: None)
+    calls = []
+    _stub_hdsentinel(monkeypatch, calls)
+
+    with web_app._progress_lock:
+        web_app._progress_states[formatting.path] = SimpleNamespace(status="formatting")
+
+    res = client.post("/api/health", json={})
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert [d["path"] for d in payload["devices"]] == [idle.path]
+    assert payload["blocked_paths"] == [formatting.path]
+
+
+def test_api_health_skips_externally_started_format(monkeypatch, client):
+    idle = _fake_device("/dev/sde", web_app._disk.PORTS[0], serial="S-301")
+    external = _fake_device("/dev/sdf", web_app._disk.PORTS[1], serial="S-302")
+    monkeypatch.setattr(web_app._disk, "discover", _fake_discover([idle, external]))
+    calls = []
+    _stub_hdsentinel(monkeypatch, calls)
+    monkeypatch.setattr(
+        web_app, "_path_reports_format_in_progress", lambda path: path == external.path
+    )
+
+    res = client.post("/api/health", json={"devices": [idle.path, external.path]})
+    assert res.status_code == 200
+    payload = res.get_json()
+    assert [d["path"] for d in payload["devices"]] == [idle.path]
+    assert payload["blocked_paths"] == [external.path]
 
 
 def test_api_health_not_blocked_when_stale_state_resolves(monkeypatch, client):

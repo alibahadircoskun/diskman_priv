@@ -110,13 +110,6 @@ _health_cache_by_path: dict[str, dict[str, str]] = {}
 _zeroed_cache_lock = threading.Lock()
 _zeroed_cache: dict[str, dict[str, object]] = {}
 
-# Short-lived discovery cache (used by /api/discover and /api/missing) to
-# avoid re-spawning lsblk + sg_readcap on back-to-back requests during normal
-# UI activity. Bypassed when callers request settle=True or include_zeroed=True.
-_discovery_cache: dict = {'ts': 0.0, 'result': None}
-_discovery_cache_lock = threading.Lock()
-_DISCOVERY_CACHE_TTL = 3.0
-
 _TERMINAL_FORMAT_STATUSES = {"done", "done_nostart", "failed", "lost"}
 _FORMAT_IN_PROGRESS_RE = re.compile(
     r"progress indication|format(?:\s+command)?\s+in\s+progress|in progress.*format|not ready.*format",
@@ -174,14 +167,11 @@ def devstate_to_dict(s: _disk.DevState) -> dict:
     }
 
 
-def _get_devices_enriched(*, include_zeroed: bool = False, settle: bool = True) -> list[_disk.Device]:
-    use_cache = not settle and not include_zeroed
-    if use_cache:
-        with _discovery_cache_lock:
-            if (time.monotonic() - _discovery_cache['ts'] < _DISCOVERY_CACHE_TTL
-                    and _discovery_cache['result'] is not None):
-                return list(_discovery_cache['result'])
-
+def _get_devices_enriched(
+    *,
+    include_zeroed: bool = False,
+    settle: bool = True,
+) -> list[_disk.Device]:
     devices = _disk.discover(settle=settle)
     if devices:
         _disk.enrich_lsblk(devices)
@@ -189,19 +179,7 @@ def _get_devices_enriched(*, include_zeroed: bool = False, settle: bool = True) 
         if include_zeroed:
             _disk.enrich_zeroed_status(devices)
         _apply_zeroed_cache(devices)
-
-    if use_cache:
-        with _discovery_cache_lock:
-            _discovery_cache['result'] = list(devices)
-            _discovery_cache['ts'] = time.monotonic()
-
     return devices
-
-
-def _invalidate_discovery_cache() -> None:
-    with _discovery_cache_lock:
-        _discovery_cache['ts'] = 0.0
-        _discovery_cache['result'] = None
 
 
 def _active_format_paths() -> set[str]:
@@ -249,6 +227,19 @@ def _format_conflict_response(active_paths: set[str]):
     }), 409
 
 
+def _format_blocked_fields(blocked_paths: set[str]) -> dict:
+    """Per-disk skip payload for scans that ran on the remaining disks."""
+    ordered = sorted(blocked_paths)
+    return {
+        "code": "format_active",
+        "blocked_paths": ordered,
+        "errors": [
+            {"path": path, "error": "format active", "code": "format_active"}
+            for path in ordered
+        ],
+    }
+
+
 def _path_reports_format_in_progress(path: str) -> bool:
     sg_path = _disk.sg_device(path)
     if not sg_path:
@@ -273,26 +264,50 @@ def _path_reports_format_in_progress(path: str) -> bool:
     return bool(_FORMAT_IN_PROGRESS_RE.search("\n".join(outputs)))
 
 
+def _externally_formatting_paths(paths: list[str]) -> set[str]:
+    """Detect formats not launched by this service, probing paths in parallel."""
+    if not paths:
+        return set()
+
+    found: set[str] = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(paths), 8)) as ex:
+        fut_to_path = {ex.submit(_path_reports_format_in_progress, path): path for path in paths}
+        for fut, path in fut_to_path.items():
+            try:
+                if fut.result():
+                    found.add(path)
+            except Exception:
+                # Detection failure should not abort request; proceed to scan path.
+                pass
+    return found
+
+
 def _zeroed_cache_key(path: str, serial: str) -> str:
-    serial_norm = (serial or "").strip()
+    serial_norm = (serial or "").strip().upper()
     return f"{serial_norm}|{path}"
 
 
 def _store_zeroed_cache(path: str, serial: str, zeroed: str) -> None:
+    path = (path or "").strip()
+    serial_norm = (serial or "").strip().upper()
+    # A path alone is not a stable disk identity: hot-swapped disks routinely
+    # reuse /dev/sdX. Do not cache a destructive-state result without a serial.
+    if not path or not serial_norm:
+        return
     normalized = zeroed if zeroed in {"zero", "data"} else ""
     entry = {
         "path": path,
-        "serial": (serial or "").strip(),
+        "serial": serial_norm,
         "zeroed": normalized,
         "at": time.time(),
     }
-    key = _zeroed_cache_key(path, serial)
+    key = _zeroed_cache_key(path, serial_norm)
     with _zeroed_cache_lock:
         _zeroed_cache[key] = entry
 
 
 def _invalidate_zeroed_cache(path: str, serial: str) -> None:
-    serial_norm = (serial or "").strip()
+    serial_norm = (serial or "").strip().upper()
     with _zeroed_cache_lock:
         drop_keys = [
             k for k, entry in _zeroed_cache.items()
@@ -304,25 +319,22 @@ def _invalidate_zeroed_cache(path: str, serial: str) -> None:
 
 def _apply_zeroed_cache(devices: list[_disk.Device]) -> None:
     with _zeroed_cache_lock:
-        entries = list(_zeroed_cache.values())
-
-    by_serial = {
-        str(entry.get("serial", "")).strip(): str(entry.get("zeroed", "")).strip()
-        for entry in entries
-        if str(entry.get("serial", "")).strip()
-    }
-    by_path = {
-        str(entry.get("path", "")).strip(): str(entry.get("zeroed", "")).strip()
-        for entry in entries
-        if str(entry.get("path", "")).strip()
-    }
+        cached_by_identity = {
+            (
+                str(entry.get("path", "")).strip(),
+                str(entry.get("serial", "")).strip().upper(),
+            ): str(entry.get("zeroed", "")).strip()
+            for entry in _zeroed_cache.values()
+            if str(entry.get("path", "")).strip()
+            and str(entry.get("serial", "")).strip()
+        }
 
     for dev in devices:
-        serial = (dev.serial or "").strip()
-        if serial and serial in by_serial:
-            dev.zeroed = by_serial[serial]
+        path = (dev.path or "").strip()
+        serial = (dev.serial or "").strip().upper()
+        if not path or not serial:
             continue
-        cached = by_path.get(dev.path)
+        cached = cached_by_identity.get((path, serial))
         if cached is not None:
             dev.zeroed = cached
 
@@ -687,7 +699,13 @@ def api_discover():
 @app.route("/api/missing")
 def api_missing():
     try:
-        devices = _get_devices_enriched(include_zeroed=False, settle=False)
+        force_refresh = request.args.get("refresh", "").strip().lower() in {"1", "true", "yes"}
+        devices = _get_devices_enriched(
+            include_zeroed=False,
+            # A manual refresh waits for pending udev hot-plug events. Normal
+            # background reads stay fast, but both paths always rediscover.
+            settle=force_refresh,
+        )
         by_port = {d.port: d for d in devices}
         ordered_ports = sorted(_disk.PORTS, key=lambda p: _disk.PORT_TO_SLOT.get(p, 999))
         slots = []
@@ -726,16 +744,24 @@ def api_health():
     requested_paths = {str(p).strip() for p in raw_paths if str(p).strip()}
 
     try:
-        active_paths = _active_format_paths()
-        if active_paths and (not requested_paths or active_paths.intersection(requested_paths)):
-            return _format_conflict_response(active_paths if not requested_paths else active_paths.intersection(requested_paths))
-
         devices = _disk.discover()
         if requested_paths:
             devices = [d for d in devices if d.path in requested_paths]
         if not devices:
             return jsonify({"devices": [], "rc": 0, "elapsed": 0,
                             "message": "No disks found for requested selection."})
+
+        # A formatting disk is skipped, not scanned — the rest of the selection
+        # still gets a health scan.
+        candidate_paths = [d.path for d in devices]
+        blocked_paths = _active_format_paths().intersection(candidate_paths)
+        blocked_paths.update(_externally_formatting_paths(
+            [path for path in candidate_paths if path not in blocked_paths]))
+
+        devices = [d for d in devices if d.path not in blocked_paths]
+        if not devices:
+            return _format_conflict_response(blocked_paths)
+        blocked_fields = _format_blocked_fields(blocked_paths) if blocked_paths else {}
 
         _disk.enrich_lsblk(devices)
 
@@ -750,6 +776,7 @@ def api_health():
                 "cached": True,
                 "cache_age": round(cache_age, 1),
                 "message": f"Using cached health from {cache_age:.1f}s ago.",
+                **blocked_fields,
             })
 
         if not _health_scan_lock.acquire(blocking=False):
@@ -765,6 +792,7 @@ def api_health():
                     "in_progress": True,
                     "cache_age": round(cache_age, 1),
                     "message": f"Health scan already running; showing cached data from {cache_age:.1f}s ago.",
+                    **blocked_fields,
                 })
             return jsonify({"error": "Health scan already running. Please retry shortly."}), 409
 
@@ -812,6 +840,7 @@ def api_health():
                 "devices": [device_to_dict(d, include_output=include_output) for d in devices],
                 "rc": rc,
                 "elapsed": round(elapsed, 1),
+                **blocked_fields,
             }
             if timed_out:
                 resp["timeout"] = True
@@ -891,9 +920,6 @@ def api_format_start():
     with _format_jobs_lock:
         _format_jobs[job_id] = started
 
-    if started:
-        _invalidate_discovery_cache()
-
     return jsonify({"job_id": job_id, "started": started, "failed": failed})
 
 
@@ -939,19 +965,8 @@ def api_zeroed_scan():
         valid_paths.append(path)
 
     # Detect formatting directly from sg_requests to catch runs not launched by this service.
-    externally_active: set[str] = set()
-    probe_candidates = [path for path in valid_paths if path not in blocked_paths]
-    if probe_candidates:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(probe_candidates), 8)) as ex:
-            fut_to_path = {ex.submit(_path_reports_format_in_progress, path): path for path in probe_candidates}
-            for fut, path in fut_to_path.items():
-                try:
-                    if fut.result():
-                        externally_active.add(path)
-                except Exception:
-                    # Detection failure should not abort request; proceed to scan path.
-                    pass
-    blocked_paths.update(externally_active)
+    blocked_paths.update(_externally_formatting_paths(
+        [path for path in valid_paths if path not in blocked_paths]))
 
     if blocked_paths:
         for path in requested_paths:
